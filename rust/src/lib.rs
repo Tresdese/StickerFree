@@ -80,6 +80,28 @@ pub(crate) fn on_photos(paths: Vec<String>) {
     with(|a| a.photos_picked(paths));
 }
 
+/// Botón «Atrás» de Android: cierra el diálogo abierto o vuelve a la pantalla anterior.
+#[cfg(target_os = "android")]
+pub(crate) fn on_back() {
+    with(|a| {
+        let ui = &a.ui;
+        if ui.get_confirm_text() != "" {
+            a.delete = None;
+            ui.set_confirm_text("".into());
+        } else if ui.get_show_exit() {
+            ui.set_show_exit(false);
+        } else if ui.get_show_support() {
+            ui.set_show_support(false);
+        } else {
+            match ui.get_screen() {
+                2 => a.exit_editor(false),
+                1 | 3 => a.back(),
+                _ => platform::to_background(),
+            }
+        }
+    });
+}
+
 pub(crate) fn on_whatsapp(status: String, message: String) {
     with(|a| a.whatsapp_result(&status, &message));
 }

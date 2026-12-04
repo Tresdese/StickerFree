@@ -8,6 +8,7 @@ import android.graphics.ImageDecoder
 import android.net.Uri
 import android.os.Build
 import android.provider.MediaStore
+import android.util.Log
 import java.io.File
 
 /**
@@ -22,10 +23,26 @@ class MainActivity : NativeActivity() {
         private const val PICK_PHOTOS = 1
         private const val ADD_PACK = 2
         private const val MAX_SIDE = 1024
+        private const val TAG = "StickerFree"
     }
 
     private external fun nativeOnPhotos(paths: Array<String>)
     private external fun nativeOnWhatsApp(status: String, message: String)
+    private external fun nativeOnBack()
+
+    /** Rust decide qué hace «Atrás»: volver a la pantalla anterior o, en la lista, llamar a [toBackground]. */
+    @Deprecated("NativeActivity no usa OnBackPressedDispatcher")
+    override fun onBackPressed() = nativeOnBack()
+
+    /** Llamado desde Rust en la pantalla principal: no se cierra la actividad. */
+    fun toBackground() = runOnUiThread { moveTaskToBack(true) }
+
+    override fun onDestroy() {
+        super.onDestroy()
+        // El estado de Rust apunta a esta actividad; si Android la cierra, se empieza de cero
+        // al volver a abrir la app. Todo se guarda en cada cambio.
+        if (isFinishing) System.exit(0)
+    }
 
     private var addingId = ""
 
@@ -65,14 +82,17 @@ class MainActivity : NativeActivity() {
                     if (clip != null) for (i in 0 until clip.itemCount) uris += clip.getItemAt(i).uri
                     else data.data?.let { uris += it }
                 }
+                Log.i(TAG, "Selector: resultado=$resultCode, fotos=${uris.size}")
                 // Decodificar fotos grandes fuera del hilo principal.
                 Thread {
                     val paths = uris.mapIndexedNotNull { i, uri -> importPhoto(uri, i) }
+                    Log.i(TAG, "Fotos importadas: ${paths.size} de ${uris.size}")
                     nativeOnPhotos(paths.toTypedArray())
                 }.start()
             }
             ADD_PACK -> {
                 val error = data?.getStringExtra("validation_error")
+                Log.i(TAG, "WhatsApp: resultado=$resultCode, error=$error")
                 when {
                     resultCode == RESULT_OK -> nativeOnWhatsApp(if (isAdded(addingId)) "ok" else "unverified", "")
                     error != null -> nativeOnWhatsApp("error", error)
@@ -96,6 +116,7 @@ class MainActivity : NativeActivity() {
         file.outputStream().use { bitmap.compress(Bitmap.CompressFormat.PNG, 100, it) }
         file.path
     } catch (e: Exception) {
+        Log.w(TAG, "No se pudo importar una foto", e)
         null
     }
 

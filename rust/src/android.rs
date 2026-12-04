@@ -35,6 +35,10 @@ pub fn pick_photos() {
     call("pickPhotos", "()V", &[]);
 }
 
+pub fn to_background() {
+    call("toBackground", "()V", &[]);
+}
+
 pub fn add_to_whatsapp(id: &str, name: &str) {
     call("addToWhatsApp", "(Ljava/lang/String;Ljava/lang/String;)V", &[id, name]);
 }
@@ -67,4 +71,9 @@ extern "system" fn Java_com_tresdese_stickerfree_MainActivity_nativeOnWhatsApp(
     let status: String = env.get_string(&status).map(Into::into).unwrap_or_default();
     let message: String = env.get_string(&message).map(Into::into).unwrap_or_default();
     let _ = slint::invoke_from_event_loop(move || crate::on_whatsapp(status, message));
+}
+
+#[no_mangle]
+extern "system" fn Java_com_tresdese_stickerfree_MainActivity_nativeOnBack(_env: JNIEnv, _this: JObject) {
+    let _ = slint::invoke_from_event_loop(crate::on_back);
 }
