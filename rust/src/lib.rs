@@ -178,12 +178,15 @@ impl App {
         self.parts.clear();
         self.ui.set_status("".into());
         self.ui.set_pack_name(self.lib.packs[i].name.clone().into());
+        self.ui.set_pack_author(self.lib.packs[i].author.clone().into());
         self.refresh_pack();
         self.ui.set_screen(1);
     }
 
     fn create_pack(&mut self) {
-        self.lib.packs.push(Pack { id: model::new_id(), ..Pack::default() });
+        // Se propone el autor del último paquete para no tener que escribirlo cada vez.
+        let author = self.lib.packs.last().map(|p| p.author.clone()).unwrap_or_default();
+        self.lib.packs.push(Pack { id: model::new_id(), author, ..Pack::default() });
         self.save();
         self.show_pack(self.lib.packs.len() - 1);
     }
@@ -213,8 +216,18 @@ impl App {
         self.ui.set_confirm_text("".into());
     }
 
+    fn set_author(&mut self, author: String) {
+        self.pack().author = author;
+        self.after_text_edit();
+    }
+
     fn rename(&mut self, name: String) {
         self.pack().name = name;
+        self.after_text_edit();
+    }
+
+    /// Tras escribir en un campo no se refresca todo: reasignar el texto movería el cursor.
+    fn after_text_edit(&mut self) {
         self.touched();
         let pending = self.lib.packs[self.cur].pending().unwrap_or_default();
         self.ui.set_pending(pending.into());
@@ -573,6 +586,7 @@ pub fn run(root: PathBuf) -> Result<(), slint::PlatformError> {
     ui.on_open_settings(|| with(|a| a.ui.set_screen(3)));
     ui.on_back(|| with(App::back));
     ui.on_rename(|t| with(|a| a.rename(t.into())));
+    ui.on_set_author(|t| with(|a| a.set_author(t.into())));
     ui.on_add_photos(platform::pick_photos);
     ui.on_select(|i| {
         with(|a| {

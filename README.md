@@ -8,7 +8,7 @@ Crea stickers para WhatsApp a partir de tus fotos, sin anuncios, sin cuenta y si
 ## Qué hace
 
 - **Mis paquetes:** crear, abrir y eliminar paquetes. Los borradores se guardan en el teléfono.
-- **Detalle del paquete:** nombre libre (hasta 128 caracteres), añadir fotos con el selector de Android,
+- **Detalle del paquete:** nombre y autor libres (hasta 128 caracteres cada uno; un paquete nuevo propone el autor del anterior), añadir fotos con el selector de Android,
   elegir el icono y reordenar con «Mover arriba / abajo». También muestra el requisito pendiente
   («Agrega 2 stickers más…»).
 - **Editor:**

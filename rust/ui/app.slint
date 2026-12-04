@@ -85,6 +85,7 @@ export component AppWindow inherits Window {
 
     // P-02
     in-out property <string> pack-name;
+    in-out property <string> pack-author;
     in property <image> pack-icon;
     in property <[Thumb]> stickers;
     in property <int> selected: -1;
@@ -92,6 +93,7 @@ export component AppWindow inherits Window {
     in property <bool> busy;
     in property <[Part]> parts;
     callback rename(string);
+    callback set-author(string);
     callback add-photos();
     callback select(int);
     callback edit-sticker();
@@ -188,7 +190,7 @@ export component AppWindow inherits Window {
                             width: 60px;
                             background: #dddddd;
                             border-radius: 6px;
-                            Image { source: p.icon; accessible-role: none; }
+                            Image { source: p.icon; width: 100%; height: 100%; accessible-role: none; }
                         }
                         VerticalLayout {
                             alignment: center;
@@ -219,7 +221,7 @@ export component AppWindow inherits Window {
                 height: 56px;
                 background: #dddddd;
                 border-radius: 6px;
-                Image { source: root.pack-icon; accessible-role: image; accessible-label: "Icono del paquete"; }
+                Image { source: root.pack-icon; width: 100%; height: 100%; accessible-role: image; accessible-label: "Icono del paquete"; }
             }
             VerticalLayout {
                 alignment: center;
@@ -232,6 +234,16 @@ export component AppWindow inherits Window {
                 if root.pack-name.character-count > 100: Label {
                     text: root.pack-name.character-count + "/128";
                     color: root.pack-name.character-count > 128 ? #b71c1c : #444;
+                }
+                LineEdit {
+                    text <=> root.pack-author;
+                    placeholder-text: "Autor";
+                    accessible-label: "Autor del paquete";
+                    edited(t) => { root.set-author(t); }
+                }
+                if root.pack-author.character-count > 100: Label {
+                    text: root.pack-author.character-count + "/128";
+                    color: root.pack-author.character-count > 128 ? #b71c1c : #444;
                 }
             }
         }

@@ -235,7 +235,7 @@ pub fn export(lib: &Library, pack: &Pack) -> Result<Vec<(String, String)>, Expor
         let meta = serde_json::json!({
             "identifier": id,
             "name": name,
-            "publisher": "StickerFree",
+            "publisher": pack.author,
             "tray": "tray.png",
             "version": pack.data_version.to_string(),
             "stickers": list,
@@ -296,7 +296,7 @@ mod tests {
     fn export_31_in_two_valid_parts() {
         let mut lib = temp_lib();
         let src = lib.root.join("src.png");
-        let mut pack = Pack { id: "p".into(), name: "Prueba".into(), icon: 30, ..Pack::default() };
+        let mut pack = Pack { id: "p".into(), name: "Prueba".into(), author: "Autora".into(), icon: 30, ..Pack::default() };
         for i in 0..31u8 {
             RgbaImage::from_pixel(64, 64, Rgba([i * 8, 100, 50, 255])).save(&src).unwrap();
             pack.stickers.push(import_photo(&lib, &src).unwrap());
@@ -314,6 +314,7 @@ mod tests {
                 seen.push(bytes);
             }
             assert!(fs::read(d.join("tray.png")).unwrap().len() <= TRAY_MAX_BYTES);
+            assert_eq!(meta["publisher"], "Autora");
         }
         assert_eq!(seen.len(), 31);
         // Cada sticker tiene un color distinto: el orden exportado debe coincidir con el original.

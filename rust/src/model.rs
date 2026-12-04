@@ -41,6 +41,8 @@ impl Default for Sticker {
 pub struct Pack {
     pub id: String,
     pub name: String,
+    /// Autor que WhatsApp muestra en el paquete («publisher»).
+    pub author: String,
     pub icon: usize,
     pub stickers: Vec<Sticker>,
     /// Se incrementa en cada exportación para que WhatsApp recargue las imágenes.
@@ -67,6 +69,10 @@ impl Pack {
             Some("Escribe un nombre para tu paquete".into())
         } else if self.name.chars().count() > NAME_MAX {
             Some(format!("El nombre supera los {NAME_MAX} caracteres"))
+        } else if self.author.trim().is_empty() {
+            Some("Escribe el autor del paquete".into())
+        } else if self.author.chars().count() > NAME_MAX {
+            Some(format!("El autor supera los {NAME_MAX} caracteres"))
         } else if n < MIN_STICKERS {
             let f = MIN_STICKERS - n;
             Some(format!(
@@ -186,6 +192,8 @@ mod tests {
         let mut p = Pack::default();
         assert_eq!(p.pending().unwrap(), "Escribe un nombre para tu paquete");
         p.name = "Gatos ñandú 😺".into();
+        assert_eq!(p.pending().unwrap(), "Escribe el autor del paquete");
+        p.author = "Tresdese".into();
         p.stickers = vec![Sticker::default()];
         assert_eq!(
             p.pending().unwrap(),
@@ -195,6 +203,9 @@ mod tests {
         p.stickers.push(Sticker::default());
         assert!(p.pending().is_none());
         p.name = "x".repeat(129);
+        assert!(p.pending().is_some());
+        p.name = "Gatos".into();
+        p.author = "x".repeat(129);
         assert!(p.pending().is_some());
     }
 

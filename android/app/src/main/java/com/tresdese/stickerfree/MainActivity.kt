@@ -95,7 +95,11 @@ class MainActivity : NativeActivity() {
                 val error = data?.getStringExtra("validation_error")
                 Log.i(TAG, "WhatsApp: resultado=$resultCode, error=$error")
                 when {
-                    resultCode == RESULT_OK -> nativeOnWhatsApp(if (isAdded(addingId)) "ok" else "unverified", "")
+                    resultCode == RESULT_OK -> {
+                        val added = isAdded(addingId)
+                        Log.i(TAG, "WhatsApp confirma el paquete $addingId: $added")
+                        nativeOnWhatsApp(if (added) "ok" else "unverified", "")
+                    }
                     error != null -> nativeOnWhatsApp("error", error)
                     else -> nativeOnWhatsApp("cancel", "")
                 }
