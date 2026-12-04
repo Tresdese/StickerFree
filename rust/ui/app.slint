@@ -1,0 +1,409 @@
+import { Button, LineEdit, Slider, ScrollView } from "std-widgets.slint";
+
+export struct PackRow { name: string, detail: string, icon: image }
+export struct Thumb { img: image, is-icon: bool, bad: bool }
+export struct Part { name: string, status: string }
+
+component Title inherits Text {
+    font-size: 22px;
+    font-weight: 700;
+    vertical-alignment: center;
+}
+
+component Hint inherits Text {
+    font-size: 15px;
+    wrap: word-wrap;
+}
+
+component Label inherits Text {
+    font-size: 14px;
+    color: #444;
+}
+
+component Swatches {
+    in property <[color]> colors;
+    in property <[string]> names;
+    in-out property <int> current;
+    callback picked();
+    HorizontalLayout {
+        spacing: 8px;
+        alignment: start;
+        for c[i] in colors: Rectangle {
+            width: 44px;
+            height: 44px;
+            border-radius: 22px;
+            background: c;
+            border-width: i == current ? 4px : 1px;
+            border-color: i == current ? #1565c0 : #888;
+            accessible-role: button;
+            accessible-label: names[i] + (i == current ? ", elegido" : "");
+            accessible-action-default => { current = i; picked(); }
+            TouchArea {
+                clicked => { current = i; picked(); }
+            }
+        }
+    }
+}
+
+component Dialog inherits Rectangle {
+    in property <string> message;
+    background: #0009;
+    TouchArea { }
+    Rectangle {
+        x: 16px;
+        width: parent.width - 32px;
+        height: box.preferred-height;
+        y: (parent.height - self.height) / 2;
+        background: white;
+        border-radius: 12px;
+        box := VerticalLayout {
+            padding: 20px;
+            spacing: 12px;
+            Hint { text: message; color: #111; }
+            @children
+        }
+    }
+}
+
+export component AppWindow inherits Window {
+    title: "StickerFree";
+    preferred-width: 400px;
+    preferred-height: 780px;
+    background: #fafafa;
+    default-font-size: 15px;
+
+    in property <int> screen; // 0 paquetes, 1 detalle, 2 editor, 3 ajustes
+    in property <string> status;
+
+    // P-01
+    in property <[PackRow]> packs;
+    callback create-pack();
+    callback open-pack(int);
+    callback delete-pack(int);
+    callback open-settings();
+    callback back();
+
+    // P-02
+    in-out property <string> pack-name;
+    in property <image> pack-icon;
+    in property <[Thumb]> stickers;
+    in property <int> selected: -1;
+    in property <string> pending;
+    in property <bool> busy;
+    in property <[Part]> parts;
+    callback rename(string);
+    callback add-photos();
+    callback select(int);
+    callback edit-sticker();
+    callback move-sticker(int);
+    callback set-icon();
+    callback delete-sticker();
+    callback add-whatsapp();
+    callback add-part(int);
+
+    // P-03
+    in property <image> canvas;
+    in property <bool> can-undo;
+    in-out property <int> tab;
+    in-out property <int> tool;
+    in-out property <float> brush: 24;
+    in-out property <float> zoom: 1;
+    in-out property <float> outline: 8;
+    in-out property <int> outline-color;
+    in-out property <string> text;
+    in-out property <float> text-size: 64;
+    in-out property <float> text-y: 0.85;
+    in-out property <int> text-color;
+    in-out property <bool> dark-bg;
+    in property <bool> show-exit;
+    callback stroke-start(float, float);
+    callback stroke-move(float, float);
+    callback stroke-end();
+    callback param-changed();
+    callback redraw();
+    callback undo();
+    callback save-sticker();
+    callback exit-editor();
+    callback exit-discard();
+    callback exit-continue();
+
+    // Confirmación genérica (eliminar)
+    in property <string> confirm-text;
+    callback confirm-yes();
+    callback confirm-no();
+
+    // P-05
+    in-out property <bool> show-support;
+
+    property <[color]> palette: [#ffffff, #000000, #ffd400, #e53935, #1e88e5, #43a047];
+    property <[string]> palette-names: ["Blanco", "Negro", "Amarillo", "Rojo", "Azul", "Verde"];
+    property <length> cell: (root.width - 32px) / 3;
+    property <length> canvas-size: min(root.width - 24px, root.height * 0.45);
+
+    changed tab => { root.redraw(); }
+    changed dark-bg => { root.redraw(); }
+
+    // ---------- P-01 Mis paquetes ----------
+    if root.screen == 0: VerticalLayout {
+        padding: 16px;
+        spacing: 12px;
+        HorizontalLayout {
+            Title { text: "Mis paquetes"; }
+            Button { text: "Ajustes"; clicked => { root.open-settings(); } }
+        }
+        if root.status != "": Hint { text: root.status; color: #b71c1c; }
+        if root.packs.length == 0: VerticalLayout {
+            alignment: center;
+            spacing: 16px;
+            vertical-stretch: 1;
+            Hint { text: "Todavía no tienes paquetes."; horizontal-alignment: center; }
+            Button { text: "Crear paquete"; primary: true; clicked => { root.create-pack(); } }
+        }
+        if root.packs.length > 0: ScrollView {
+            vertical-stretch: 1;
+            VerticalLayout {
+                spacing: 8px;
+                for p[i] in root.packs: Rectangle {
+                    height: 76px;
+                    border-radius: 10px;
+                    background: #eeeeee;
+                    accessible-role: button;
+                    accessible-label: p.name + ", " + p.detail;
+                    accessible-action-default => { root.open-pack(i); }
+                    TouchArea { clicked => { root.open-pack(i); } }
+                    HorizontalLayout {
+                        padding: 8px;
+                        spacing: 12px;
+                        Rectangle {
+                            width: 60px;
+                            background: #dddddd;
+                            border-radius: 6px;
+                            Image { source: p.icon; accessible-role: none; }
+                        }
+                        VerticalLayout {
+                            alignment: center;
+                            Text { text: p.name; font-weight: 700; overflow: elide; }
+                            Text { text: p.detail; color: #555; overflow: elide; }
+                        }
+                        Button { text: "Eliminar"; clicked => { root.delete-pack(i); } }
+                    }
+                }
+            }
+        }
+        if root.packs.length > 0: Button { text: "Crear paquete"; primary: true; clicked => { root.create-pack(); } }
+    }
+
+    // ---------- P-02 Detalle del paquete ----------
+    if root.screen == 1: VerticalLayout {
+        padding: 16px;
+        spacing: 10px;
+        HorizontalLayout {
+            spacing: 8px;
+            Button { text: "Atrás"; clicked => { root.back(); } }
+            Title { text: "Paquete"; }
+        }
+        HorizontalLayout {
+            spacing: 12px;
+            Rectangle {
+                width: 56px;
+                height: 56px;
+                background: #dddddd;
+                border-radius: 6px;
+                Image { source: root.pack-icon; accessible-role: image; accessible-label: "Icono del paquete"; }
+            }
+            VerticalLayout {
+                alignment: center;
+                LineEdit {
+                    text <=> root.pack-name;
+                    placeholder-text: "Nombre del paquete";
+                    accessible-label: "Nombre del paquete";
+                    edited(t) => { root.rename(t); }
+                }
+                if root.pack-name.character-count > 100: Label {
+                    text: root.pack-name.character-count + "/128";
+                    color: root.pack-name.character-count > 128 ? #b71c1c : #444;
+                }
+            }
+        }
+        Button { text: "Añadir fotos"; clicked => { root.add-photos(); } }
+        ScrollView {
+            vertical-stretch: 1;
+            content-height: ceil(root.stickers.length / 3) * root.cell;
+            for s[i] in root.stickers: Rectangle {
+                x: mod(i, 3) * root.cell;
+                y: floor(i / 3) * root.cell;
+                width: root.cell - 6px;
+                height: root.cell - 6px;
+                background: #e4e4e4;
+                border-radius: 6px;
+                border-width: (i == root.selected || s.bad) ? 4px : 0px;
+                border-color: s.bad ? #b71c1c : #1565c0;
+                accessible-role: button;
+                accessible-label: "Sticker " + (i + 1) + (s.is-icon ? ", icono del paquete" : "") + (s.bad ? ", con error" : "") + (i == root.selected ? ", seleccionado" : "");
+                accessible-action-default => { root.select(i); }
+                Image { source: s.img; width: parent.width - 8px; height: parent.height - 8px; }
+                if s.is-icon: Rectangle {
+                    x: 4px;
+                    y: 4px;
+                    width: badge.preferred-width + 8px;
+                    height: badge.preferred-height + 4px;
+                    background: #1565c0;
+                    border-radius: 4px;
+                    badge := Text { text: "Icono"; color: white; font-size: 12px; }
+                }
+                TouchArea { clicked => { root.select(i); } }
+            }
+        }
+        if root.selected >= 0: VerticalLayout {
+            spacing: 6px;
+            HorizontalLayout {
+                spacing: 6px;
+                Button { text: "Editar sticker"; primary: true; clicked => { root.edit-sticker(); } }
+                Button { text: "Usar como icono"; clicked => { root.set-icon(); } }
+                Button { text: "Eliminar"; clicked => { root.delete-sticker(); } }
+            }
+            HorizontalLayout {
+                spacing: 6px;
+                Button { text: "Mover arriba"; enabled: root.selected > 0; clicked => { root.move-sticker(-1); } }
+                Button { text: "Mover abajo"; enabled: root.selected < root.stickers.length - 1; clicked => { root.move-sticker(1); } }
+            }
+        }
+        for p[i] in root.parts: HorizontalLayout {
+            spacing: 8px;
+            VerticalLayout {
+                alignment: center;
+                Text { text: p.name; font-weight: 700; overflow: elide; }
+                Label { text: p.status; }
+            }
+            Button { text: "Añadir"; enabled: !root.busy; clicked => { root.add-part(i); } }
+        }
+        if root.pending != "": Hint { text: root.pending; color: #444; }
+        if root.status != "": Hint { text: root.status; color: #0d47a1; }
+        Button {
+            text: root.busy ? "Preparando paquete…" : "Añadir a WhatsApp";
+            primary: true;
+            enabled: root.pending == "" && !root.busy;
+            clicked => { root.add-whatsapp(); }
+        }
+    }
+
+    // ---------- P-03 Editor de sticker ----------
+    if root.screen == 2: VerticalLayout {
+        padding: 12px;
+        spacing: 8px;
+        HorizontalLayout {
+            spacing: 6px;
+            Button { text: "Cerrar"; clicked => { root.exit-editor(); } }
+            Button { text: "Deshacer"; enabled: root.can-undo; clicked => { root.undo(); } }
+            Button { text: "Guardar sticker"; primary: true; clicked => { root.save-sticker(); } }
+        }
+        HorizontalLayout {
+            alignment: center;
+            Rectangle {
+                width: root.canvas-size;
+                height: root.canvas-size;
+                Image { source: root.canvas; width: 100%; height: 100%; accessible-role: image; accessible-label: "Lienzo del sticker"; }
+                TouchArea {
+                    pointer-event(e) => {
+                        if (e.kind == PointerEventKind.down) {
+                            root.stroke-start(self.mouse-x / self.width * 512, self.mouse-y / self.height * 512);
+                        } else if (e.kind == PointerEventKind.up || e.kind == PointerEventKind.cancel) {
+                            root.stroke-end();
+                        }
+                    }
+                    moved => {
+                        if (self.pressed) {
+                            root.stroke-move(self.mouse-x / self.width * 512, self.mouse-y / self.height * 512);
+                        }
+                    }
+                }
+            }
+        }
+        HorizontalLayout {
+            spacing: 6px;
+            Button { text: "Recorte"; primary: root.tab == 0; clicked => { root.tab = 0; } }
+            Button { text: "Texto"; primary: root.tab == 1; clicked => { root.tab = 1; } }
+            Button { text: "Vista previa"; primary: root.tab == 2; clicked => { root.tab = 2; } }
+        }
+        ScrollView {
+            vertical-stretch: 1;
+            if root.tab == 0: VerticalLayout {
+                spacing: 6px;
+                HorizontalLayout {
+                    spacing: 6px;
+                    Button { text: "Borrar"; primary: root.tool == 0; clicked => { root.tool = 0; } }
+                    Button { text: "Restaurar"; primary: root.tool == 1; clicked => { root.tool = 1; } }
+                    Button { text: "Mover"; primary: root.tool == 2; clicked => { root.tool = 2; } }
+                }
+                Label { text: "Tamaño del pincel"; }
+                Slider { minimum: 4; maximum: 80; value <=> root.brush; accessible-label: "Tamaño del pincel"; }
+                Label { text: "Tamaño de la foto"; }
+                Slider { minimum: 0.3; maximum: 3; value <=> root.zoom; accessible-label: "Tamaño de la foto"; changed => { root.param-changed(); } }
+                Label { text: root.outline < 1 ? "Borde exterior: sin borde" : "Borde exterior: " + round(root.outline) + " px"; }
+                Slider { minimum: 0; maximum: 24; value <=> root.outline; accessible-label: "Grosor del borde exterior"; changed => { root.param-changed(); } }
+                Swatches { colors: root.palette; names: root.palette-names; current <=> root.outline-color; picked => { root.param-changed(); } }
+            }
+            if root.tab == 1: VerticalLayout {
+                spacing: 6px;
+                LineEdit {
+                    text <=> root.text;
+                    placeholder-text: "Escribe un texto";
+                    accessible-label: "Texto del sticker";
+                    edited => { root.param-changed(); }
+                }
+                Label { text: "Tamaño del texto"; }
+                Slider { minimum: 20; maximum: 140; value <=> root.text-size; accessible-label: "Tamaño del texto"; changed => { root.param-changed(); } }
+                Label { text: "Posición vertical"; }
+                Slider { minimum: 0.05; maximum: 0.95; value <=> root.text-y; accessible-label: "Posición vertical del texto"; changed => { root.param-changed(); } }
+                Label { text: "Color del texto"; }
+                Swatches { colors: root.palette; names: root.palette-names; current <=> root.text-color; picked => { root.param-changed(); } }
+            }
+            if root.tab == 2: VerticalLayout {
+                spacing: 8px;
+                HorizontalLayout {
+                    spacing: 6px;
+                    Button { text: "Fondo claro"; primary: !root.dark-bg; clicked => { root.dark-bg = false; } }
+                    Button { text: "Fondo oscuro"; primary: root.dark-bg; clicked => { root.dark-bg = true; } }
+                }
+                Label { text: "Así se verá en el chat:"; }
+                HorizontalLayout {
+                    alignment: start;
+                    Image { source: root.canvas; width: 110px; height: 110px; accessible-role: image; accessible-label: "Vista previa pequeña"; }
+                }
+                Label { text: "El fondo solo sirve para la vista previa; el sticker se exporta transparente."; wrap: word-wrap; }
+            }
+        }
+    }
+
+    // ---------- P-05 Ajustes ----------
+    if root.screen == 3: VerticalLayout {
+        padding: 16px;
+        spacing: 12px;
+        HorizontalLayout {
+            spacing: 8px;
+            Button { text: "Atrás"; clicked => { root.back(); } }
+            Title { text: "Ajustes"; }
+        }
+        Hint { text: "Todas las herramientas de StickerFree son gratuitas: sin anuncios, sin cuenta y sin subir tus fotos."; }
+        Button { text: "Apoyar el proyecto"; clicked => { root.show-support = true; } }
+        Rectangle { vertical-stretch: 1; }
+    }
+
+    if root.screen == 3 && root.show-support: Dialog {
+        message: "Gracias por querer apoyar StickerFree. Donar es voluntario y no cambia ninguna función. El medio de donación todavía no está definido.";
+        Button { text: "Cerrar"; clicked => { root.show-support = false; } }
+    }
+
+    if root.show-exit: Dialog {
+        message: "Tienes cambios sin guardar en este sticker.";
+        Button { text: "Guardar"; primary: true; clicked => { root.save-sticker(); } }
+        Button { text: "Descartar"; clicked => { root.exit-discard(); } }
+        Button { text: "Seguir editando"; clicked => { root.exit-continue(); } }
+    }
+
+    if root.confirm-text != "": Dialog {
+        message: root.confirm-text;
+        Button { text: "Eliminar"; primary: true; clicked => { root.confirm-yes(); } }
+        Button { text: "Cancelar"; clicked => { root.confirm-no(); } }
+    }
+}
