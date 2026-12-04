@@ -1,4 +1,4 @@
-import { Button, LineEdit, Slider, ScrollView } from "std-widgets.slint";
+import { Button, LineEdit, Slider, ScrollView, Palette } from "std-widgets.slint";
 
 export struct PackRow { name: string, detail: string, icon: image }
 export struct Thumb { img: image, is-icon: bool, bad: bool }
@@ -137,11 +137,23 @@ export component AppWindow inherits Window {
 
     property <[color]> palette: [#ffffff, #000000, #ffd400, #e53935, #1e88e5, #43a047];
     property <[string]> palette-names: ["Blanco", "Negro", "Amarillo", "Rojo", "Azul", "Verde"];
-    property <length> cell: (root.width - 32px) / 3;
-    property <length> canvas-size: min(root.width - 24px, root.height * 0.45);
+    // Zona útil: sin barras del sistema ni teclado en pantalla.
+    property <length> body-w: root.width - root.safe-area-insets.left - root.safe-area-insets.right;
+    property <length> body-h: root.height - root.safe-area-insets.top - max(root.safe-area-insets.bottom, root.virtual-keyboard-size.height);
+    property <length> cell: (root.body-w - 32px) / 3;
+    property <length> canvas-size: min(root.body-w - 24px, root.body-h * 0.45);
+
+    // shortcut: solo tema claro; añadir el oscuro cuando se defina la paleta (sección 3 de la especificación).
+    init => { Palette.color-scheme = ColorScheme.light; }
 
     changed tab => { root.redraw(); }
     changed dark-bg => { root.redraw(); }
+
+    body := Rectangle {
+    x: root.safe-area-insets.left;
+    y: root.safe-area-insets.top;
+    width: root.body-w;
+    height: root.body-h;
 
     // ---------- P-01 Mis paquetes ----------
     if root.screen == 0: VerticalLayout {
@@ -405,5 +417,6 @@ export component AppWindow inherits Window {
         message: root.confirm-text;
         Button { text: "Eliminar"; primary: true; clicked => { root.confirm-yes(); } }
         Button { text: "Cancelar"; clicked => { root.confirm-no(); } }
+    }
     }
 }

@@ -37,11 +37,11 @@ Crea stickers para WhatsApp a partir de tus fotos, sin anuncios, sin cuenta y si
 ## Compilar
 
 Requisitos: Rust con el target `aarch64-linux-android`, [cargo-ndk](https://github.com/bbqsrc/cargo-ndk),
-Android SDK (plataforma 35 y build-tools 35), NDK 27 y JDK 17–21.
+Android SDK (plataforma 35 y build-tools 35), **NDK 30** (la Skia precompilada de Slint necesita su libc++) y JDK 17–21.
 
 ```sh
 export ANDROID_HOME=$HOME/Android/Sdk
-export ANDROID_NDK_HOME=$ANDROID_HOME/ndk/27.2.12479018
+export ANDROID_NDK_HOME=$ANDROID_HOME/ndk/30.0.16248370
 export JAVA_HOME=/ruta/al/jdk-21
 echo "sdk.dir=$ANDROID_HOME" > android/local.properties
 ./build.sh
@@ -58,7 +58,7 @@ STICKERFREE_PICK=/ruta/foto1.jpg:/ruta/foto2.png cargo run
 
 ## Pendiente
 
-- Probarlo en un Android real: añadir un paquete de 3 stickers y enviar uno en un chat.
+- Probado en un Galaxy S21+ (Android 15): abre, crea paquetes, guarda el nombre y muestra el teclado. Falta: añadir un paquete de 3 stickers y enviar uno en un chat.
 - Probar el pincel, el teclado en pantalla y la vista con texto grande en el teléfono.
 - Comprobar qué ocurre en WhatsApp al renombrar o cambiar un paquete ya añadido.
 - Fuera de esta versión:
