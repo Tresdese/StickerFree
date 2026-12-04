@@ -12,12 +12,12 @@ Crea stickers para WhatsApp a partir de tus fotos, sin anuncios, sin cuenta y si
   elegir el icono y reordenar con «Mover arriba / abajo». También muestra el requisito pendiente
   («Agrega 2 stickers más…»).
 - **Editor:**
-  - pincel para borrar y restaurar sin alterar la foto original;
-  - mover y escalar la foto;
-  - borde exterior (grosor y color, o sin borde);
-  - una línea de texto con tamaño, posición, color y contorno automático;
+  - recorte rectangular, libre o con proporción fija (1:1, 4:3, 3:4, 3:2, 16:9, 9:16): se arrastra el marco
+    o una de sus esquinas, y la foto original no se modifica;
+  - una línea de texto opcional con tamaño, posición vertical y color;
   - deshacer;
   - vista previa sobre fondo claro u oscuro.
+  - No añade bordes. Como WhatsApp exige stickers cuadrados, un recorte que no sea 1:1 se centra y lo que sobra queda transparente.
 - **Añadir a WhatsApp:**
   - valida y genera WebP de 512 × 512 px (≤ 100 KB) y un icono PNG de 96 × 96 px (≤ 50 KB);
   - más de 30 stickers se dividen en paquetes válidos (31 → 28 + 3);
@@ -62,7 +62,8 @@ STICKERFREE_PICK=/ruta/foto1.jpg:/ruta/foto2.png cargo run
 - Probar el pincel, el teclado en pantalla y la vista con texto grande en el teléfono.
 - Comprobar qué ocurre en WhatsApp al renombrar o cambiar un paquete ya añadido.
 - Fuera de esta versión:
-  - recorte automático;
+  - recorte automático del fondo;
+  - girar y voltear;
   - varias tipografías y texto de varias líneas;
   - elegir los emojis de cada sticker;
   - zoom con dos dedos;

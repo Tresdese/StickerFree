@@ -105,11 +105,7 @@ export component AppWindow inherits Window {
     in property <image> canvas;
     in property <bool> can-undo;
     in-out property <int> tab;
-    in-out property <int> tool;
-    in-out property <float> brush: 24;
-    in-out property <float> zoom: 1;
-    in-out property <float> outline: 8;
-    in-out property <int> outline-color;
+    in-out property <int> ratio; // índice en RATIOS de crop.rs
     in-out property <string> text;
     in-out property <float> text-size: 64;
     in-out property <float> text-y: 0.85;
@@ -120,6 +116,8 @@ export component AppWindow inherits Window {
     callback stroke-move(float, float);
     callback stroke-end();
     callback param-changed();
+    callback ratio-picked();
+    callback reset-crop();
     callback redraw();
     callback undo();
     callback save-sticker();
@@ -341,19 +339,26 @@ export component AppWindow inherits Window {
             vertical-stretch: 1;
             if root.tab == 0: VerticalLayout {
                 spacing: 6px;
+                Label { text: "Arrastra el marco para moverlo o una esquina para cambiar su tamaño."; wrap: word-wrap; }
                 HorizontalLayout {
                     spacing: 6px;
-                    Button { text: "Borrar"; primary: root.tool == 0; clicked => { root.tool = 0; } }
-                    Button { text: "Restaurar"; primary: root.tool == 1; clicked => { root.tool = 1; } }
-                    Button { text: "Mover"; primary: root.tool == 2; clicked => { root.tool = 2; } }
+                    for r[i] in ["Libre", "1:1", "4:3", "3:4"]: Button {
+                        text: r;
+                        primary: root.ratio == i;
+                        accessible-label: i == 0 ? "Recorte libre" : "Proporción " + r;
+                        clicked => { root.ratio = i; root.ratio-picked(); }
+                    }
                 }
-                Label { text: "Tamaño del pincel"; }
-                Slider { minimum: 4; maximum: 80; value <=> root.brush; accessible-label: "Tamaño del pincel"; }
-                Label { text: "Tamaño de la foto"; }
-                Slider { minimum: 0.3; maximum: 3; value <=> root.zoom; accessible-label: "Tamaño de la foto"; changed => { root.param-changed(); } }
-                Label { text: root.outline < 1 ? "Borde exterior: sin borde" : "Borde exterior: " + round(root.outline) + " px"; }
-                Slider { minimum: 0; maximum: 24; value <=> root.outline; accessible-label: "Grosor del borde exterior"; changed => { root.param-changed(); } }
-                Swatches { colors: root.palette; names: root.palette-names; current <=> root.outline-color; picked => { root.param-changed(); } }
+                HorizontalLayout {
+                    spacing: 6px;
+                    for r[i] in ["3:2", "16:9", "9:16"]: Button {
+                        text: r;
+                        primary: root.ratio == i + 4;
+                        accessible-label: "Proporción " + r;
+                        clicked => { root.ratio = i + 4; root.ratio-picked(); }
+                    }
+                    Button { text: "Restablecer"; clicked => { root.reset-crop(); } }
+                }
             }
             if root.tab == 1: VerticalLayout {
                 spacing: 6px;

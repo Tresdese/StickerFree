@@ -1,4 +1,5 @@
 //! Biblioteca local: paquetes, stickers y su guardado en disco.
+use crate::crop::Crop;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -10,36 +11,27 @@ pub const NAME_MAX: usize = 128;
 /// Límite documentado por WhatsApp para Android: 10 paquetes por app.
 pub const MAX_EXPORTED: usize = 10;
 
-/// Capas editables de un sticker. La foto y la máscara viven en archivos aparte.
+/// Capas editables de un sticker. La foto original vive en un archivo aparte y no se modifica.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 #[serde(default)]
 pub struct Sticker {
     pub id: String,
-    pub scale: f32,
-    pub dx: f32,
-    pub dy: f32,
+    pub crop: Crop,
     pub text: String,
     pub text_size: f32,
     pub text_y: f32,
     pub text_color: u32,
-    pub outline: f32,
-    pub outline_color: u32,
 }
 
 impl Default for Sticker {
     fn default() -> Self {
         Sticker {
             id: String::new(),
-            scale: 1.0,
-            dx: 0.0,
-            dy: 0.0,
+            crop: Crop::default(),
             text: String::new(),
             text_size: 64.0,
             text_y: 0.85,
             text_color: 0xffff_ffff,
-            // Sin borde: alrededor de una foto sin recortar solo añade franjas blancas.
-            outline: 0.0,
-            outline_color: 0xffff_ffff,
         }
     }
 }
@@ -95,7 +87,7 @@ pub struct Library {
 impl Library {
     /// Abre la biblioteca. Si el archivo está dañado se aparta (no se sobrescribe) y se avisa.
     pub fn open(root: &Path) -> (Library, Option<String>) {
-        for d in ["photos", "masks", "thumbs", "export", "import"] {
+        for d in ["photos", "thumbs", "export", "import"] {
             let _ = fs::create_dir_all(root.join(d));
         }
         let file = root.join("library.json");
@@ -125,16 +117,12 @@ impl Library {
     pub fn photo(&self, id: &str) -> PathBuf {
         self.root.join("photos").join(format!("{id}.png"))
     }
-    pub fn mask(&self, id: &str) -> PathBuf {
-        self.root.join("masks").join(format!("{id}.png"))
-    }
     pub fn thumb(&self, id: &str) -> PathBuf {
         self.root.join("thumbs").join(format!("{id}.png"))
     }
 
     pub fn remove_sticker_files(&self, id: &str) {
         let _ = fs::remove_file(self.photo(id));
-        let _ = fs::remove_file(self.mask(id));
         let _ = fs::remove_file(self.thumb(id));
     }
 }

@@ -1,3 +1,4 @@
+pub mod crop;
 pub mod model;
 pub mod render;
 
@@ -23,7 +24,7 @@ mod platform {
 
 slint::include_modules!();
 
-use image::{GrayImage, RgbaImage};
+use image::RgbaImage;
 use model::{Library, Pack, Sticker};
 use slint::{ComponentHandle, Image, ModelRc, Rgba8Pixel, SharedPixelBuffer, VecModel};
 use std::cell::RefCell;
@@ -35,13 +36,15 @@ const UNDO_LIMIT: usize = 20;
 struct Editor {
     idx: usize,
     photo: RgbaImage,
-    mask: GrayImage,
+    /// Foto encajada sobre cuadros, para no recalcularla en cada fotograma.
+    base: RgbaImage,
     st: Sticker,
-    undo: Vec<(GrayImage, Sticker)>,
+    undo: Vec<Sticker>,
     dirty: bool,
     /// Varios cambios seguidos de controles cuentan como un solo paso de deshacer.
     burst: bool,
-    last: Option<(f32, f32)>,
+    /// Arrastre en curso: qué se arrastra, dónde empezó (píxeles de la foto) y el recorte inicial.
+    drag: Option<(crop::Handle, (f32, f32), crop::Crop)>,
 }
 
 struct App {
@@ -293,13 +296,15 @@ impl App {
 
     fn open_editor(&mut self) {
         let Some(idx) = self.sel else { return };
-        let st = self.lib.packs[self.cur].stickers[idx].clone();
-        match render::load_layers(&self.lib, &st) {
-            Ok((photo, mask)) => {
-                self.ed = Some(Editor { idx, photo, mask, st, undo: Vec::new(), dirty: false, burst: false, last: None });
+        let mut st = self.lib.packs[self.cur].stickers[idx].clone();
+        match render::load_photo(&self.lib, &st) {
+            Ok(photo) => {
+                st.crop = st.crop.or_full(photo.width() as f32, photo.height() as f32);
+                let base = render::crop_base(&photo);
+                self.ed = Some(Editor { idx, photo, base, st, undo: Vec::new(), dirty: false, burst: false, drag: None });
                 self.push_props();
                 self.ui.set_tab(0);
-                self.ui.set_tool(0);
+                self.ui.set_ratio(0);
                 self.ui.set_screen(2);
                 self.redraw();
             }
@@ -310,9 +315,6 @@ impl App {
     fn push_props(&self) {
         let Some(e) = &self.ed else { return };
         let (ui, st) = (&self.ui, &e.st);
-        ui.set_zoom(st.scale);
-        ui.set_outline(st.outline);
-        ui.set_outline_color(color_index(st.outline_color));
         ui.set_text(st.text.clone().into());
         ui.set_text_size(st.text_size);
         ui.set_text_y(st.text_y);
@@ -320,7 +322,7 @@ impl App {
     }
 
     fn snapshot(e: &mut Editor) {
-        e.undo.push((e.mask.clone(), e.st.clone()));
+        e.undo.push(e.st.clone());
         if e.undo.len() > UNDO_LIMIT {
             e.undo.remove(0);
         }
@@ -334,45 +336,73 @@ impl App {
             Self::snapshot(e);
             e.burst = true;
         }
-        let pick = |i: i32| COLORS[i.clamp(0, COLORS.len() as i32 - 1) as usize];
-        e.st.scale = ui.get_zoom();
-        e.st.outline = ui.get_outline();
-        e.st.outline_color = pick(ui.get_outline_color());
         e.st.text = ui.get_text().into();
         e.st.text_size = ui.get_text_size();
         e.st.text_y = ui.get_text_y();
-        e.st.text_color = pick(ui.get_text_color());
+        e.st.text_color = COLORS[ui.get_text_color().clamp(0, COLORS.len() as i32 - 1) as usize];
         self.request_redraw();
+    }
+
+    fn ratio(&self) -> Option<f32> {
+        crop::RATIOS[self.ui.get_ratio().clamp(0, crop::RATIOS.len() as i32 - 1) as usize]
+    }
+
+    /// Botón de proporción: ajusta el recorte a la proporción elegida.
+    fn ratio_picked(&mut self) {
+        let r = self.ratio();
+        let Some(e) = &mut self.ed else { return };
+        Self::snapshot(e);
+        e.burst = false;
+        let (w, h) = (e.photo.width() as f32, e.photo.height() as f32);
+        e.st.crop = e.st.crop.with_ratio(r, w, h);
+        self.redraw();
+    }
+
+    fn reset_crop(&mut self) {
+        let Some(e) = &mut self.ed else { return };
+        Self::snapshot(e);
+        e.burst = false;
+        e.st.crop = crop::Crop::full(e.photo.width() as f32, e.photo.height() as f32);
+        self.ui.set_ratio(0);
+        self.redraw();
     }
 
     fn redraw(&self) {
         let Some(e) = &self.ed else { return };
-        let img = render::compose(&e.photo, &e.mask, &e.st);
-        let bg = match (self.ui.get_tab(), self.ui.get_dark_bg()) {
-            (2, true) => render::Bg::Dark,
-            (2, false) => render::Bg::Light,
-            _ => render::Bg::Checker,
+        let (w, h) = (e.photo.width() as f32, e.photo.height() as f32);
+        let img = match (self.ui.get_tab(), self.ui.get_dark_bg()) {
+            (0, _) => render::crop_view(&e.base, w, h, e.st.crop),
+            (2, dark) => render::with_background(
+                &render::compose(&e.photo, &e.st),
+                if dark { render::Bg::Dark } else { render::Bg::Light },
+            ),
+            _ => render::with_background(&render::compose(&e.photo, &e.st), render::Bg::Checker),
         };
-        self.ui.set_canvas(to_image(&render::with_background(&img, bg)));
+        self.ui.set_canvas(to_image(&img));
         self.ui.set_can_undo(!e.undo.is_empty());
     }
 
+    /// Dedo sobre el lienzo (coordenadas de 0 a 512). Solo actúa en la pestaña «Recorte».
     fn stroke(&mut self, x: f32, y: f32, start: bool) {
-        let (tool, radius) = (self.ui.get_tool(), self.ui.get_brush());
+        if self.ui.get_tab() != 0 {
+            return;
+        }
+        let r = self.ratio();
         let Some(e) = &mut self.ed else { return };
+        let (w, h) = (e.photo.width() as f32, e.photo.height() as f32);
+        let (s, ox, oy) = render::fit(w, h);
+        let p = ((x - ox) / s, (y - oy) / s);
         if start {
-            Self::snapshot(e);
-            e.burst = false;
-            e.last = Some((x, y));
+            // Margen de toque de las esquinas: 48 px del lienzo, sea cual sea el tamaño de la foto.
+            e.drag = e.st.crop.hit(p, 48.0 / s).map(|hnd| (hnd, p, e.st.crop));
+            if e.drag.is_some() {
+                Self::snapshot(e);
+                e.burst = false;
+            }
+            return;
         }
-        let Some(last) = e.last else { return };
-        if tool == 2 {
-            e.st.dx += x - last.0;
-            e.st.dy += y - last.1;
-        } else {
-            render::brush(&mut e.mask, &e.st, last, (x, y), radius, tool == 1);
-        }
-        e.last = Some((x, y));
+        let Some((hnd, p0, c0)) = e.drag else { return };
+        e.st.crop = c0.drag(hnd, (p.0 - p0.0, p.1 - p0.1), r, w, h);
         self.request_redraw();
     }
 
@@ -392,8 +422,7 @@ impl App {
 
     fn undo(&mut self) {
         let Some(e) = &mut self.ed else { return };
-        if let Some((mask, st)) = e.undo.pop() {
-            e.mask = mask;
+        if let Some(st) = e.undo.pop() {
             e.st = st;
             e.burst = false;
         }
@@ -404,11 +433,7 @@ impl App {
     fn save_sticker(&mut self) {
         self.ui.set_show_exit(false);
         let Some(e) = self.ed.take() else { return };
-        let saved = e
-            .mask
-            .save(self.lib.mask(&e.st.id))
-            .and_then(|_| render::save_thumb(&self.lib, &e.st, &render::compose(&e.photo, &e.mask, &e.st)));
-        if let Err(err) = saved {
+        if let Err(err) = render::save_thumb(&self.lib, &e.st, &render::compose(&e.photo, &e.st)) {
             // Se conserva el editor abierto para no perder el trabajo.
             self.ui.set_status(format!("No se pudo guardar el sticker: {err}").into());
             self.ed = Some(e);
@@ -563,7 +588,9 @@ pub fn run(root: PathBuf) -> Result<(), slint::PlatformError> {
     ui.on_add_part(|i| with(|a| a.add_part(i as usize)));
     ui.on_stroke_start(|x, y| with(|a| a.stroke(x, y, true)));
     ui.on_stroke_move(|x, y| with(|a| a.stroke(x, y, false)));
-    ui.on_stroke_end(|| with(|a| a.ed.iter_mut().for_each(|e| e.last = None)));
+    ui.on_stroke_end(|| with(|a| a.ed.iter_mut().for_each(|e| e.drag = None)));
+    ui.on_ratio_picked(|| with(App::ratio_picked));
+    ui.on_reset_crop(|| with(App::reset_crop));
     ui.on_param_changed(|| with(App::param_changed));
     ui.on_redraw(|| with(|a| a.redraw()));
     ui.on_undo(|| with(App::undo));

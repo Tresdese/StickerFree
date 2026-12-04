@@ -1,9 +1,11 @@
 //! Composición del sticker a partir de sus capas y exportación para WhatsApp.
+use crate::crop::Crop;
 use crate::model::{part_name, split_sizes, Library, Pack, Sticker, MAX_EXPORTED};
 use ab_glyph::{FontRef, PxScale};
 use image::imageops::{self, FilterType};
 use image::{GrayImage, Luma, Rgba, RgbaImage};
 use imageproc::distance_transform::Norm;
+use imageproc::rect::Rect;
 use imageproc::{drawing, morphology};
 use std::fs;
 use std::path::Path;
@@ -23,12 +25,20 @@ fn rgba(c: u32) -> Rgba<u8> {
     Rgba([(c >> 16) as u8, (c >> 8) as u8, c as u8, (c >> 24) as u8])
 }
 
-/// Escala y posición de la foto dentro del lienzo de 512 px.
-pub fn placement(w: u32, h: u32, st: &Sticker) -> (f32, f32, f32) {
-    let s = SIZE as f32 / w.max(h) as f32 * st.scale;
-    let ox = (SIZE as f32 - w as f32 * s) / 2.0 + st.dx;
-    let oy = (SIZE as f32 - h as f32 * s) / 2.0 + st.dy;
-    (s, ox, oy)
+/// Escala y posición de una imagen `w` × `h` encajada y centrada en el lienzo de 512 px.
+pub fn fit(w: f32, h: f32) -> (f32, f32, f32) {
+    let s = SIZE as f32 / w.max(h);
+    (s, (SIZE as f32 - w * s) / 2.0, (SIZE as f32 - h * s) / 2.0)
+}
+
+/// La imagen encajada en 512 × 512; lo que sobra queda transparente (WhatsApp exige stickers cuadrados).
+fn fit_image(img: &RgbaImage) -> RgbaImage {
+    let (s, ox, oy) = fit(img.width() as f32, img.height() as f32);
+    let w = (img.width() as f32 * s).round().max(1.0) as u32;
+    let h = (img.height() as f32 * s).round().max(1.0) as u32;
+    let mut out = RgbaImage::new(SIZE, SIZE);
+    imageops::overlay(&mut out, &imageops::resize(img, w, h, FilterType::Triangle), ox.round() as i64, oy.round() as i64);
+    out
 }
 
 /// Pinta `color` donde `mask` es distinta de cero.
@@ -40,33 +50,52 @@ fn paint(out: &mut RgbaImage, mask: &GrayImage, color: Rgba<u8>) {
     }
 }
 
-fn binary_alpha(img: &RgbaImage) -> GrayImage {
-    GrayImage::from_fn(img.width(), img.height(), |x, y| {
-        Luma([if img.get_pixel(x, y)[3] >= 128 { 255 } else { 0 }])
-    })
-}
-
-/// Sticker final de 512 × 512 con fondo transparente.
-pub fn compose(photo: &RgbaImage, mask: &GrayImage, st: &Sticker) -> RgbaImage {
-    let (s, ox, oy) = placement(photo.width(), photo.height(), st);
-    let mut cut = photo.clone();
-    for (p, m) in cut.pixels_mut().zip(mask.pixels()) {
-        p[3] = (p[3] as u16 * m[0] as u16 / 255) as u8;
-    }
-    let nw = (photo.width() as f32 * s).round().max(1.0) as u32;
-    let nh = (photo.height() as f32 * s).round().max(1.0) as u32;
-    let scaled = imageops::resize(&cut, nw, nh, FilterType::Triangle);
-    let mut layer = RgbaImage::new(SIZE, SIZE);
-    imageops::overlay(&mut layer, &scaled, ox.round() as i64, oy.round() as i64);
-
-    let mut out = RgbaImage::new(SIZE, SIZE);
-    if st.outline >= 1.0 {
-        let border = morphology::dilate(&binary_alpha(&layer), Norm::L2, st.outline.min(255.0) as u8);
-        paint(&mut out, &border, rgba(st.outline_color));
-    }
-    imageops::overlay(&mut out, &layer, 0, 0);
+/// Sticker final de 512 × 512: la zona recortada de la foto y, si hay, el texto.
+pub fn compose(photo: &RgbaImage, st: &Sticker) -> RgbaImage {
+    let (pw, ph) = photo.dimensions();
+    let c = st.crop.or_full(pw as f32, ph as f32);
+    let x = (c.x.round().max(0.0) as u32).min(pw - 1);
+    let y = (c.y.round().max(0.0) as u32).min(ph - 1);
+    let w = (c.w.round() as u32).clamp(1, pw - x);
+    let h = (c.h.round() as u32).clamp(1, ph - y);
+    let mut out = fit_image(&imageops::crop_imm(photo, x, y, w, h).to_image());
     if !st.text.trim().is_empty() {
         draw_text(&mut out, st);
+    }
+    out
+}
+
+/// Foto completa encajada sobre cuadros, para la pestaña «Recorte». Se calcula una vez por edición.
+pub fn crop_base(photo: &RgbaImage) -> RgbaImage {
+    with_background(&fit_image(photo), Bg::Checker)
+}
+
+/// Pestaña «Recorte»: oscurece lo que queda fuera y dibuja el marco con sus esquinas.
+pub fn crop_view(base: &RgbaImage, pw: f32, ph: f32, c: Crop) -> RgbaImage {
+    let (s, ox, oy) = fit(pw, ph);
+    let (x0, y0) = (ox + c.x * s, oy + c.y * s);
+    let (x1, y1) = (x0 + c.w * s, y0 + c.h * s);
+    let mut out = base.clone();
+    for (x, y, p) in out.enumerate_pixels_mut() {
+        let (fx, fy) = (x as f32, y as f32);
+        if fx < x0 || fx >= x1 || fy < y0 || fy >= y1 {
+            for i in 0..3 {
+                p[i] = (p[i] as u16 * 2 / 5) as u8;
+            }
+        }
+    }
+    let white = Rgba([255, 255, 255, 255]);
+    let (rw, rh) = ((x1 - x0).max(2.0) as u32, (y1 - y0).max(2.0) as u32);
+    drawing::draw_hollow_rect_mut(&mut out, Rect::at(x0 as i32, y0 as i32).of_size(rw, rh), white);
+    drawing::draw_hollow_rect_mut(&mut out, Rect::at(x0 as i32 + 1, y0 as i32 + 1).of_size(rw.max(4) - 2, rh.max(4) - 2), white);
+    // Esquinas gruesas: muestran dónde se puede tocar para cambiar el tamaño.
+    let (len, t) = (28i32, 6u32);
+    for (cx, cy, dx, dy) in [(x0, y0, 1, 1), (x1, y0, -1, 1), (x0, y1, 1, -1), (x1, y1, -1, -1)] {
+        let (cx, cy) = (cx as i32, cy as i32);
+        let hx = if dx > 0 { cx } else { cx - len };
+        let vy = if dy > 0 { cy } else { cy - len };
+        drawing::draw_filled_rect_mut(&mut out, Rect::at(hx, if dy > 0 { cy } else { cy - t as i32 }).of_size(len as u32, t), white);
+        drawing::draw_filled_rect_mut(&mut out, Rect::at(if dx > 0 { cx } else { cx - t as i32 }, vy).of_size(t, len as u32), white);
     }
     out
 }
@@ -96,21 +125,6 @@ fn draw_text(out: &mut RgbaImage, st: &Sticker) {
     }
 }
 
-/// Borra o restaura la máscara a lo largo de un trazo dado en coordenadas del lienzo.
-pub fn brush(mask: &mut GrayImage, st: &Sticker, from: (f32, f32), to: (f32, f32), radius: f32, restore: bool) {
-    let (s, ox, oy) = placement(mask.width(), mask.height(), st);
-    let map = |(x, y): (f32, f32)| ((x - ox) / s, (y - oy) / s);
-    let (a, b) = (map(from), map(to));
-    let r = (radius / s).max(1.0);
-    let steps = (((b.0 - a.0).powi(2) + (b.1 - a.1).powi(2)).sqrt() / (r / 2.0)).ceil().max(1.0) as i32;
-    let v = Luma([if restore { 255 } else { 0 }]);
-    for i in 0..=steps {
-        let t = i as f32 / steps as f32;
-        let p = ((a.0 + (b.0 - a.0) * t) as i32, (a.1 + (b.1 - a.1) * t) as i32);
-        drawing::draw_filled_circle_mut(mask, p, r as i32, v);
-    }
-}
-
 pub enum Bg {
     Checker,
     Light,
@@ -129,20 +143,19 @@ pub fn with_background(img: &RgbaImage, bg: Bg) -> RgbaImage {
     out
 }
 
-pub fn load_layers(lib: &Library, st: &Sticker) -> image::ImageResult<(RgbaImage, GrayImage)> {
-    Ok((image::open(lib.photo(&st.id))?.to_rgba8(), image::open(lib.mask(&st.id))?.to_luma8()))
+pub fn load_photo(lib: &Library, st: &Sticker) -> image::ImageResult<RgbaImage> {
+    Ok(image::open(lib.photo(&st.id))?.to_rgba8())
 }
 
 pub fn render(lib: &Library, st: &Sticker) -> image::ImageResult<RgbaImage> {
-    let (photo, mask) = load_layers(lib, st)?;
-    Ok(compose(&photo, &mask, st))
+    Ok(compose(&load_photo(lib, st)?, st))
 }
 
 pub fn save_thumb(lib: &Library, st: &Sticker, img: &RgbaImage) -> image::ImageResult<()> {
     imageops::resize(img, 192, 192, FilterType::Triangle).save(lib.thumb(&st.id))
 }
 
-/// Copia una foto elegida a la biblioteca con una máscara completa. La foto original no se modifica.
+/// Copia una foto elegida a la biblioteca. La foto original no se modifica.
 pub fn import_photo(lib: &Library, path: &Path) -> image::ImageResult<Sticker> {
     let mut img = image::open(path)?.to_rgba8();
     if img.width().max(img.height()) > MAX_PHOTO {
@@ -151,10 +164,8 @@ pub fn import_photo(lib: &Library, path: &Path) -> image::ImageResult<Sticker> {
         img = imageops::resize(&img, w.max(1), h.max(1), FilterType::Triangle);
     }
     let st = Sticker { id: crate::model::new_id(), ..Sticker::default() };
-    let mask = GrayImage::from_pixel(img.width(), img.height(), Luma([255]));
     img.save(lib.photo(&st.id))?;
-    mask.save(lib.mask(&st.id))?;
-    save_thumb(lib, &st, &compose(&img, &mask, &st))?;
+    save_thumb(lib, &st, &compose(&img, &st))?;
     Ok(st)
 }
 
@@ -264,28 +275,20 @@ mod tests {
     }
 
     #[test]
-    fn brush_erase_and_restore() {
-        let st = Sticker::default();
-        let mut mask = GrayImage::from_pixel(512, 512, Luma([255]));
-        brush(&mut mask, &st, (256.0, 256.0), (256.0, 256.0), 20.0, false);
-        assert_eq!(mask.get_pixel(256, 256)[0], 0);
-        assert_eq!(mask.get_pixel(10, 10)[0], 255);
-        brush(&mut mask, &st, (256.0, 256.0), (256.0, 256.0), 20.0, true);
-        assert_eq!(mask.get_pixel(256, 256)[0], 255);
-    }
-
-    #[test]
-    fn compose_respects_mask_and_text() {
-        let photo = RgbaImage::from_pixel(400, 400, Rgba([200, 0, 0, 255]));
-        let mut mask = GrayImage::from_pixel(400, 400, Luma([255]));
-        let st = Sticker { outline: 0.0, ..Sticker::default() };
-        brush(&mut mask, &st, (256.0, 256.0), (256.0, 256.0), 30.0, false);
-        let out = compose(&photo, &mask, &st);
+    fn compose_uses_only_the_crop() {
+        // Mitad izquierda roja, mitad derecha azul.
+        let photo = RgbaImage::from_fn(400, 200, |x, _| if x < 200 { Rgba([255, 0, 0, 255]) } else { Rgba([0, 0, 255, 255]) });
+        let st = Sticker { crop: Crop { x: 200.0, y: 0.0, w: 200.0, h: 200.0 }, ..Sticker::default() };
+        let out = compose(&photo, &st);
         assert_eq!(out.dimensions(), (SIZE, SIZE));
-        assert_eq!(out.get_pixel(256, 256)[3], 0, "zona borrada transparente");
-        assert_eq!(out.get_pixel(100, 100)[3], 255);
-        let with_text = compose(&photo, &mask, &Sticker { text: "Hola ñ".into(), ..st });
-        assert_ne!(with_text, out);
+        assert_eq!(out.get_pixel(256, 256).0, [0, 0, 255, 255], "solo la parte azul, a lienzo completo");
+        assert_eq!(out.get_pixel(5, 5).0, [0, 0, 255, 255], "un recorte cuadrado llena el lienzo");
+        // Sin recorte: foto 2:1 encajada, con franjas transparentes arriba y abajo y sin bordes añadidos.
+        let full = compose(&photo, &Sticker::default());
+        assert_eq!(full.get_pixel(256, 10)[3], 0);
+        assert_eq!(full.get_pixel(10, 256).0, [255, 0, 0, 255]);
+        let with_text = compose(&photo, &Sticker { text: "Hola ñ".into(), ..Sticker::default() });
+        assert_ne!(with_text, full);
     }
 
     /// RF-05: 31 stickers → dos paquetes válidos, cada sticker una sola vez y en orden.
