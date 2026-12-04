@@ -58,7 +58,7 @@ STICKERFREE_PICK=/ruta/foto1.jpg:/ruta/foto2.png cargo run
 
 ## Pendiente
 
-- Probado en un Galaxy S21+ (Android 15): abre, crea paquetes, guarda el nombre y muestra el teclado. Falta: añadir un paquete de 3 stickers y enviar uno en un chat.
+- Probado en un Galaxy S21+ (Android 15): crea un paquete, importa 3 fotos y WhatsApp confirma que lo añadió. Falta comprobar que se envía un sticker en un chat.
 - Probar el pincel, el teclado en pantalla y la vista con texto grande en el teléfono.
 - Comprobar qué ocurre en WhatsApp al renombrar o cambiar un paquete ya añadido.
 - Fuera de esta versión:
