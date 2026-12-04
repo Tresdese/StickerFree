@@ -74,6 +74,7 @@ class MainActivity : NativeActivity() {
     @Deprecated("NativeActivity no ofrece la API de resultados de AndroidX")
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         super.onActivityResult(requestCode, resultCode, data)
+        Log.i(TAG, "onActivityResult: peticion=$requestCode resultado=$resultCode")
         when (requestCode) {
             PICK_PHOTOS -> {
                 val uris = mutableListOf<Uri>()
