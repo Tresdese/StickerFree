@@ -37,7 +37,8 @@ impl Default for Sticker {
             text_size: 64.0,
             text_y: 0.85,
             text_color: 0xffff_ffff,
-            outline: 8.0,
+            // Sin borde: alrededor de una foto sin recortar solo añade franjas blancas.
+            outline: 0.0,
             outline_color: 0xffff_ffff,
         }
     }

@@ -54,6 +54,7 @@ struct App {
     parts: Vec<(String, String, String)>, // id, nombre, estado
     adding: Option<usize>,
     delete: Option<usize>,
+    redraw_queued: bool,
 }
 
 thread_local! {
@@ -341,7 +342,7 @@ impl App {
         e.st.text_size = ui.get_text_size();
         e.st.text_y = ui.get_text_y();
         e.st.text_color = pick(ui.get_text_color());
-        self.redraw();
+        self.request_redraw();
     }
 
     fn redraw(&self) {
@@ -372,7 +373,21 @@ impl App {
             render::brush(&mut e.mask, &e.st, last, (x, y), radius, tool == 1);
         }
         e.last = Some((x, y));
-        self.redraw();
+        self.request_redraw();
+    }
+
+    /// Los dedos y los controles generan más eventos de los que se pueden dibujar:
+    /// se aplican todos, pero se redibuja como mucho una vez por fotograma.
+    fn request_redraw(&mut self) {
+        if !self.redraw_queued {
+            self.redraw_queued = true;
+            slint::Timer::single_shot(std::time::Duration::from_millis(16), || {
+                with(|a| {
+                    a.redraw_queued = false;
+                    a.redraw();
+                })
+            });
+        }
     }
 
     fn undo(&mut self) {
@@ -514,6 +529,7 @@ pub fn run(root: PathBuf) -> Result<(), slint::PlatformError> {
         parts: Vec::new(),
         adding: None,
         delete: None,
+        redraw_queued: false,
     };
     app.refresh_list();
     ui.set_status(warning.unwrap_or_default().into());
