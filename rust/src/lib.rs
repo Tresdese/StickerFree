@@ -217,7 +217,11 @@ fn handle(req: Request) -> Response {
                     Err(_) => failed += 1,
                 }
                 if path.starts_with(&import_dir) {
-                    let _ = std::fs::remove_file(path);
+                    if path.is_dir() {
+                        let _ = std::fs::remove_dir_all(path);
+                    } else {
+                        let _ = std::fs::remove_file(path);
+                    }
                 }
             }
 

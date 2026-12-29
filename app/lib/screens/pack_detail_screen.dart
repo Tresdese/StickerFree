@@ -6,6 +6,7 @@ import '../bridge.dart';
 import '../models.dart';
 import '../theme.dart';
 import 'editor_screen.dart';
+import 'video_trim_dialog.dart';
 
 class PackDetailScreen extends StatefulWidget {
   final PackData pack;
@@ -73,8 +74,26 @@ class _PackDetailScreenState extends State<PackDetailScreen> {
       _status = 'Importando fotos…';
     });
     try {
-      final (paths, decodeFailed) = await PlatformBridge.pickPhotos();
-      if (paths.isEmpty && decodeFailed == 0) {
+      final (pickedPaths, decodeFailed, longVideos) =
+          await PlatformBridge.pickPhotos();
+      final paths = List<String>.from(pickedPaths);
+      int extraFailed = 0;
+
+      if (longVideos.isNotEmpty && mounted) {
+        for (final video in longVideos) {
+          if (!mounted) break;
+          final extracted = await showDialog<String?>(
+            context: context,
+            barrierDismissible: false,
+            builder: (_) => VideoTrimDialog(video: video),
+          );
+          if (extracted != null && extracted.isNotEmpty) {
+            paths.add(extracted);
+          }
+        }
+      }
+
+      if (paths.isEmpty && decodeFailed == 0 && extraFailed == 0) {
         if (mounted) {
           setState(() {
             _busy = false;
@@ -92,7 +111,7 @@ class _PackDetailScreenState extends State<PackDetailScreen> {
         _invalidateExportState();
         _thumbEpoch++;
       }
-      final totalFailed = decodeFailed + rustFailed;
+      final totalFailed = decodeFailed + rustFailed + extraFailed;
       if (mounted) {
         setState(() {
           _busy = false;
@@ -409,7 +428,7 @@ class _PackDetailScreenState extends State<PackDetailScreen> {
                           OutlinedButton.icon(
                             onPressed: _busy ? null : _addPhotos,
                             icon: const Icon(Icons.add_photo_alternate_outlined),
-                            label: const Text('Añadir fotos'),
+                            label: const Text('Añadir fotos, GIFs o videos'),
                           ),
                           if (_pack.stickers.isNotEmpty) ...[
                             const SizedBox(height: 6),
@@ -521,6 +540,24 @@ class _PackDetailScreenState extends State<PackDetailScreen> {
                                                 fontSize: 11,
                                                 fontWeight: FontWeight.w600,
                                               ),
+                                            ),
+                                          ),
+                                        ),
+                                      if (st.animated)
+                                        Positioned(
+                                          right: 4,
+                                          bottom: 4,
+                                          child: Container(
+                                            padding: const EdgeInsets.all(2),
+                                            decoration: BoxDecoration(
+                                              color: const Color(0xAA000000),
+                                              borderRadius:
+                                                  BorderRadius.circular(4),
+                                            ),
+                                            child: const Icon(
+                                              Icons.play_arrow_rounded,
+                                              size: 16,
+                                              color: Colors.white,
                                             ),
                                           ),
                                         ),

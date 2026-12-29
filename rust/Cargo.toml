@@ -8,7 +8,7 @@ license = "MIT"
 crate-type = ["cdylib", "staticlib", "rlib"]
 
 [dependencies]
-image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif"] }
 imageproc = { version = "0.27", default-features = false, features = ["text"] }
 ab_glyph = "0.2"
 webp = { version = "0.3", default-features = false }

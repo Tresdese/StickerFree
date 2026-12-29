@@ -1,19 +1,24 @@
-//! Composición del sticker a partir de sus capas y exportación para WhatsApp.
-use crate::model::{part_name, split_sizes, Library, Pack, Sticker, MAX_EXPORTED};
+//! Composición del sticker (estático o animado) y exportación para WhatsApp.
+use crate::model::{part_name, split_sizes, Library, Pack, Sticker, MAX_ANIM_MS, MAX_EXPORTED};
 use ab_glyph::{FontRef, PxScale};
+use image::codecs::gif::GifDecoder;
 use image::imageops::{self, FilterType};
-use image::{GrayImage, Luma, Rgba, RgbaImage};
+use image::{AnimationDecoder, GrayImage, ImageError, Luma, Rgba, RgbaImage};
 use imageproc::distance_transform::Norm;
 use imageproc::{drawing, morphology};
 use std::fs;
+use std::io::Cursor;
 use std::path::{Path, PathBuf};
 
 pub const SIZE: u32 = 512;
 const MAX_PHOTO: u32 = 1024;
 const STICKER_MAX_BYTES: usize = 100 * 1024;
+const ANIM_MAX_BYTES: usize = 500 * 1024;
 const TRAY_SIZE: u32 = 96;
 const TRAY_MAX_BYTES: usize = 50 * 1024;
 const MAX_BORDER: u8 = 24;
+const MIN_FRAME_MS: u32 = 20;
+const MAX_IMPORT_FRAMES: usize = 180;
 const FONT: &[u8] = include_bytes!("../assets/NotoSans-ExtraBold.ttf");
 
 fn font() -> FontRef<'static> {
@@ -192,8 +197,177 @@ fn draw_text(out: &mut RgbaImage, st: &Sticker) {
     }
 }
 
+/// Decodifica una animación GIF o WebP en pares `(fotograma, duración_ms)`.
+/// Devuelve `None` si el archivo es estático (0 o 1 fotograma) o de otro formato.
+pub fn decode_animation_bytes(bytes: &[u8]) -> Option<Vec<(RgbaImage, u32)>> {
+    if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        let decoded = webp::AnimDecoder::new(bytes).decode().ok()?;
+        if !decoded.has_animation() || decoded.len() < 2 {
+            return None;
+        }
+        let mut out = Vec::with_capacity(decoded.len().min(MAX_IMPORT_FRAMES));
+        let mut last_ts = 0i32;
+        for frame in decoded.into_iter().take(MAX_IMPORT_FRAMES) {
+            let ts = frame.get_time_ms();
+            let delay = (ts - last_ts).max(MIN_FRAME_MS as i32) as u32;
+            last_ts = ts;
+            let raw = frame.get_image();
+            let (w, h) = (frame.width(), frame.height());
+            let rgba = match frame.get_layout() {
+                webp::PixelLayout::Rgba => RgbaImage::from_raw(w, h, raw.to_vec())?,
+                webp::PixelLayout::Rgb => {
+                    let mut buf = Vec::with_capacity((w * h * 4) as usize);
+                    for px in raw.chunks_exact(3) {
+                        buf.extend_from_slice(&[px[0], px[1], px[2], 255]);
+                    }
+                    RgbaImage::from_raw(w, h, buf)?
+                }
+            };
+            out.push((rgba, delay));
+        }
+        return (out.len() >= 2).then_some(out);
+    }
+
+    if bytes.len() >= 6 && &bytes[0..4] == b"GIF8" {
+        let dec = GifDecoder::new(Cursor::new(bytes)).ok()?;
+        let frames: Vec<_> = dec
+            .into_frames()
+            .take(MAX_IMPORT_FRAMES)
+            .collect::<Result<_, _>>()
+            .ok()?;
+        if frames.len() < 2 {
+            return None;
+        }
+        let mut out = Vec::with_capacity(frames.len());
+        for f in frames {
+            let (num, den) = f.delay().numer_denom_ms();
+            let ms = if den == 0 {
+                100
+            } else {
+                (num / den).max(MIN_FRAME_MS)
+            };
+            out.push((f.into_buffer(), ms));
+        }
+        return Some(out);
+    }
+
+    None
+}
+
+fn downscale_if_needed(img: RgbaImage, max_side: u32) -> RgbaImage {
+    let side = img.width().max(img.height());
+    if side <= max_side {
+        return img;
+    }
+    let k = max_side as f32 / side as f32;
+    let w = ((img.width() as f32 * k).round() as u32).max(1);
+    let h = ((img.height() as f32 * k).round() as u32).max(1);
+    imageops::resize(&img, w, h, FilterType::Triangle)
+}
+
+fn encode_anim_frames(frames: &[(RgbaImage, u32)], quality: f32) -> Option<Vec<u8>> {
+    let (w, h) = frames.first()?.0.dimensions();
+    let mut cfg = webp::WebPConfig::new().ok()?;
+    cfg.lossless = 0;
+    cfg.quality = quality;
+    let mut enc = webp::AnimEncoder::new(w, h, &cfg);
+    enc.set_bgcolor([0, 0, 0, 0]);
+    enc.set_loop_count(0);
+    let mut t = 0i32;
+    for (img, delay) in frames {
+        enc.add_frame(webp::AnimFrame::from_rgba(img.as_raw(), w, h, t));
+        t += (*delay).max(MIN_FRAME_MS) as i32;
+    }
+    enc.try_encode().ok().map(|m| m.to_vec())
+}
+
+/// Recorta una animación a la ventana `[start_ms, end_ms]`, garantizando al menos 2 fotogramas.
+pub fn trim_frames(
+    frames: &[(RgbaImage, u32)],
+    start_ms: u32,
+    end_ms: u32,
+) -> Vec<(RgbaImage, u32)> {
+    if frames.len() <= 2 || end_ms <= start_ms {
+        return frames.to_vec();
+    }
+    let mut out = Vec::new();
+    let mut t = 0u32;
+    for (img, delay) in frames {
+        let next = t.saturating_add(*delay);
+        if next > start_ms && t < end_ms {
+            out.push((img.clone(), *delay));
+        }
+        t = next;
+        if t >= end_ms {
+            break;
+        }
+    }
+    if out.len() < 2 {
+        return frames.iter().take(2).cloned().collect();
+    }
+    out
+}
+
+/// Codifica una animación WebP bajo el límite de 500 KB (bajando calidad o saltando fotogramas si hace falta).
+pub fn encode_animated_webp(frames: &[(RgbaImage, u32)]) -> Option<Vec<u8>> {
+    if frames.is_empty() {
+        return None;
+    }
+    for q in [75.0, 60.0, 45.0, 30.0, 20.0] {
+        if let Some(d) = encode_anim_frames(frames, q) {
+            if d.len() <= ANIM_MAX_BYTES {
+                return Some(d);
+            }
+        }
+    }
+    // Si sigue pasando de 500 KB, reduce fotogramas a la mitad conservando la velocidad.
+    if frames.len() >= 4 {
+        let half: Vec<(RgbaImage, u32)> = frames
+            .chunks(2)
+            .map(|c| {
+                let d: u32 = c.iter().map(|(_, ms)| *ms).sum();
+                (c[0].0.clone(), d.max(MIN_FRAME_MS))
+            })
+            .collect();
+        for q in [50.0, 35.0, 20.0] {
+            if let Some(d) = encode_anim_frames(&half, q) {
+                if d.len() <= ANIM_MAX_BYTES {
+                    return Some(d);
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Envuelve una imagen estática de 512 × 512 como WebP animado de 2 fotogramas (para paquetes mixtos).
+pub fn encode_static_as_animated_webp(img: &RgbaImage) -> Option<Vec<u8>> {
+    let mut second = img.clone();
+    // Diferencia imperceptible de 1 en alfa en una esquina para que libwebp conserve ambos fotogramas.
+    let p = second.get_pixel_mut(0, 0);
+    p[3] = if p[3] == 0 { 1 } else { p[3] - 1 };
+    let frames = [(img.clone(), 500), (second, 500)];
+    for q in [85.0, 70.0, 50.0, 30.0] {
+        if let Some(d) = encode_anim_frames(&frames, q) {
+            if d.len() <= ANIM_MAX_BYTES {
+                return Some(d);
+            }
+        }
+    }
+    None
+}
+
 pub fn load_photo(lib: &Library, st: &Sticker) -> image::ImageResult<RgbaImage> {
-    Ok(image::open(lib.photo(&st.id))?.to_rgba8())
+    if st.animated {
+        let bytes = fs::read(lib.anim(&st.id))?;
+        let frames = decode_animation_bytes(&bytes)
+            .ok_or_else(|| ImageError::IoError(std::io::Error::other("animación WebP inválida")))?;
+        let (start, end) = st.trim_range();
+        let trimmed = trim_frames(&frames, start, end);
+        Ok(trimmed.into_iter().next().unwrap().0)
+    } else {
+        Ok(image::open(lib.photo(&st.id))?.to_rgba8())
+    }
 }
 
 pub fn render(lib: &Library, st: &Sticker) -> image::ImageResult<RgbaImage> {
@@ -204,17 +378,70 @@ pub fn save_thumb(lib: &Library, st: &Sticker, img: &RgbaImage) -> image::ImageR
     imageops::resize(img, 192, 192, FilterType::Triangle).save(lib.thumb(&st.id))
 }
 
-/// Copia una foto elegida a la biblioteca. La foto original no se modifica.
+fn save_imported_animation(
+    lib: &Library,
+    frames: Vec<(RgbaImage, u32)>,
+) -> image::ImageResult<Sticker> {
+    let normalized: Vec<(RgbaImage, u32)> = frames
+        .into_iter()
+        .map(|(img, ms)| (downscale_if_needed(img, SIZE), ms))
+        .collect();
+    let duration_ms: u32 = normalized.iter().map(|(_, ms)| *ms).sum();
+    let webp_bytes = encode_anim_frames(&normalized, 75.0).ok_or_else(|| {
+        ImageError::IoError(std::io::Error::other("no se pudo codificar WebP animado"))
+    })?;
+    let st = Sticker {
+        id: crate::model::new_id(),
+        animated: true,
+        duration_ms,
+        trim_start_ms: 0,
+        trim_end_ms: duration_ms.min(MAX_ANIM_MS),
+        ..Sticker::default()
+    };
+    fs::write(lib.anim(&st.id), webp_bytes)?;
+    save_thumb(lib, &st, &compose(&normalized[0].0, &st))?;
+    Ok(st)
+}
+
+/// Copia una foto, GIF, WebP animado o carpeta de fotogramas de video a la biblioteca.
 pub fn import_photo(lib: &Library, path: &Path) -> image::ImageResult<Sticker> {
-    let mut img = image::open(path)?.to_rgba8();
-    if img.width().max(img.height()) > MAX_PHOTO {
-        let k = MAX_PHOTO as f32 / img.width().max(img.height()) as f32;
-        let (w, h) = (
-            (img.width() as f32 * k) as u32,
-            (img.height() as f32 * k) as u32,
-        );
-        img = imageops::resize(&img, w.max(1), h.max(1), FilterType::Triangle);
+    if path.is_dir() {
+        let mut entries: Vec<PathBuf> = fs::read_dir(path)?
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.is_file())
+            .collect();
+        entries.sort();
+        let mut frames = Vec::with_capacity(entries.len().min(MAX_IMPORT_FRAMES));
+        for p in entries.into_iter().take(MAX_IMPORT_FRAMES) {
+            if let Ok(img) = image::open(&p) {
+                frames.push((img.to_rgba8(), 100));
+            }
+        }
+        if frames.len() >= 2 {
+            return save_imported_animation(lib, frames);
+        }
+        if let Some((only, _)) = frames.into_iter().next() {
+            let img = downscale_if_needed(only, MAX_PHOTO);
+            let st = Sticker {
+                id: crate::model::new_id(),
+                ..Sticker::default()
+            };
+            img.save(lib.photo(&st.id))?;
+            save_thumb(lib, &st, &compose(&img, &st))?;
+            return Ok(st);
+        }
+        return Err(ImageError::IoError(std::io::Error::other(
+            "video sin fotogramas",
+        )));
     }
+
+    let bytes = fs::read(path)?;
+    if let Some(frames) = decode_animation_bytes(&bytes) {
+        return save_imported_animation(lib, frames);
+    }
+
+    let img = downscale_if_needed(image::load_from_memory(&bytes)?.to_rgba8(), MAX_PHOTO);
     let st = Sticker {
         id: crate::model::new_id(),
         ..Sticker::default()
@@ -234,7 +461,7 @@ pub fn encode_webp(img: &RgbaImage) -> Option<Vec<u8>> {
 
 fn encode_tray(img: &RgbaImage) -> Option<Vec<u8>> {
     let small = imageops::resize(img, TRAY_SIZE, TRAY_SIZE, FilterType::Triangle);
-    let mut buf = std::io::Cursor::new(Vec::new());
+    let mut buf = Cursor::new(Vec::new());
     small.write_to(&mut buf, image::ImageFormat::Png).ok()?;
     Some(buf.into_inner()).filter(|b| b.len() <= TRAY_MAX_BYTES)
 }
@@ -243,7 +470,8 @@ fn encode_tray(img: &RgbaImage) -> Option<Vec<u8>> {
 pub type ExportError = (String, Option<usize>);
 
 /// Genera todas las partes en `.tmp-*` y solo las publica si todas son válidas.
-/// Si ocurre un error en cualquier parte, limpia las carpetas temporales y no toca lo ya publicado.
+/// Si un paquete tiene al menos un sticker animado, toda la parte se exporta como paquete animado
+/// (convirtiendo las fotos estáticas de ese paquete en WebP animado de 2 fotogramas).
 pub fn export(lib: &Library, pack: &Pack) -> Result<Vec<(String, String)>, ExportError> {
     let io = |e: std::io::Error| {
         (
@@ -287,27 +515,74 @@ pub fn export(lib: &Library, pack: &Pack) -> Result<Vec<(String, String)>, Expor
         }
         staged.push((tmp.clone(), dir.join(&id), id.clone(), name.clone()));
 
+        let part_animated = pack.stickers[start..start + n].iter().any(|s| s.animated);
         let icon = if (start..start + n).contains(&pack.icon) {
             pack.icon
         } else {
             start
         };
         let mut list = Vec::new();
+
         for i in start..start + n {
             let bad = |m: String| (format!("Sticker {}: {m}", i + 1), Some(i));
-            let img = match render(lib, &pack.stickers[i]) {
-                Ok(img) => img,
-                Err(e) => {
+            let st = &pack.stickers[i];
+
+            let (data, tray_img) = if st.animated {
+                let raw = match fs::read(lib.anim(&st.id)) {
+                    Ok(b) => b,
+                    Err(e) => {
+                        cleanup(&staged);
+                        return Err(bad(format!("no se pudo leer ({e})")));
+                    }
+                };
+                let Some(frames) = decode_animation_bytes(&raw) else {
                     cleanup(&staged);
-                    return Err(bad(format!("no se pudo leer ({e})")));
-                }
+                    return Err(bad("animación dañada".into()));
+                };
+                let (ts, te) = st.trim_range();
+                let trimmed = trim_frames(&frames, ts, te);
+                let composed: Vec<(RgbaImage, u32)> = trimmed
+                    .iter()
+                    .map(|(f, ms)| (compose(f, st), *ms))
+                    .collect();
+                let first = composed[0].0.clone();
+                let Some(bytes) = encode_animated_webp(&composed) else {
+                    cleanup(&staged);
+                    return Err(bad(
+                        "pesa más de 500 KB incluso comprimido. Recorta su duración.".into(),
+                    ));
+                };
+                (bytes, first)
+            } else {
+                let img = match render(lib, st) {
+                    Ok(img) => img,
+                    Err(e) => {
+                        cleanup(&staged);
+                        return Err(bad(format!("no se pudo leer ({e})")));
+                    }
+                };
+                let bytes = if part_animated {
+                    match encode_static_as_animated_webp(&img) {
+                        Some(b) => b,
+                        None => {
+                            cleanup(&staged);
+                            return Err(bad("no se pudo empaquetar para paquete animado".into()));
+                        }
+                    }
+                } else {
+                    match encode_webp(&img) {
+                        Some(b) => b,
+                        None => {
+                            cleanup(&staged);
+                            return Err(bad(
+                                "pesa más de 100 KB incluso comprimido. Simplifícalo.".into(),
+                            ));
+                        }
+                    }
+                };
+                (bytes, img)
             };
-            let Some(data) = encode_webp(&img) else {
-                cleanup(&staged);
-                return Err(bad(
-                    "pesa más de 100 KB incluso comprimido. Simplifícalo.".into()
-                ));
-            };
+
             let file = format!("{:02}.webp", i - start + 1);
             if let Err(e) = fs::write(tmp.join(&file), data) {
                 cleanup(&staged);
@@ -316,7 +591,7 @@ pub fn export(lib: &Library, pack: &Pack) -> Result<Vec<(String, String)>, Expor
             // shortcut: un emoji fijo por sticker; dejar elegirlo cuando se pruebe la búsqueda en WhatsApp.
             list.push(serde_json::json!({ "file": file, "emojis": ["🙂"] }));
             if i == icon {
-                let Some(tray) = encode_tray(&img) else {
+                let Some(tray) = encode_tray(&tray_img) else {
                     cleanup(&staged);
                     return Err(bad("no se pudo generar el icono".into()));
                 };
@@ -332,6 +607,7 @@ pub fn export(lib: &Library, pack: &Pack) -> Result<Vec<(String, String)>, Expor
             "publisher": pack.author,
             "tray": "tray.png",
             "version": pack.data_version.to_string(),
+            "animated": part_animated,
             "stickers": list,
         });
         if let Err(e) = fs::write(tmp.join("meta.json"), meta.to_string()) {
@@ -415,7 +691,6 @@ mod tests {
         assert_eq!(out.get_pixel(256, 256).0, [0, 0, 255, 255]);
         assert_eq!(out.get_pixel(5, 5).0, [0, 0, 255, 255]);
 
-        // Borde opcional: 0 no cambia nada; >0 añade borde blanco en el contorno.
         let with_border = compose(
             &photo,
             &Sticker {
@@ -425,7 +700,6 @@ mod tests {
         );
         assert_eq!(with_border.get_pixel(4, 256).0, [255, 255, 255, 255]);
 
-        // Texto largo multilínea sin panic.
         let with_text = compose(
             &photo,
             &Sticker {
@@ -434,6 +708,68 @@ mod tests {
             },
         );
         assert_ne!(with_text, compose(&photo, &Sticker::default()));
+    }
+
+    #[test]
+    fn mixed_pack_static_and_animated_exports_valid_animated_webp() {
+        let lib = temp_lib();
+        // Crea una animación WebP de 4 fotogramas (200 ms cada uno = 800 ms).
+        let anim_src = lib.root.join("anim.webp");
+        let frames = vec![
+            (RgbaImage::from_pixel(64, 64, Rgba([255, 0, 0, 255])), 200),
+            (RgbaImage::from_pixel(64, 64, Rgba([0, 255, 0, 255])), 200),
+            (RgbaImage::from_pixel(64, 64, Rgba([0, 0, 255, 255])), 200),
+            (RgbaImage::from_pixel(64, 64, Rgba([255, 255, 0, 255])), 200),
+        ];
+        fs::write(&anim_src, encode_anim_frames(&frames, 75.0).unwrap()).unwrap();
+
+        let static_src = lib.root.join("static.png");
+        RgbaImage::from_pixel(64, 64, Rgba([100, 100, 255, 255]))
+            .save(&static_src)
+            .unwrap();
+
+        let s_anim = import_photo(&lib, &anim_src).unwrap();
+        assert!(s_anim.animated);
+        assert!(s_anim.duration_ms >= 600);
+        let s1 = import_photo(&lib, &static_src).unwrap();
+        let s2 = import_photo(&lib, &static_src).unwrap();
+        assert!(!s1.animated);
+
+        let pack = Pack {
+            id: "mix".into(),
+            name: "Mixto".into(),
+            author: "Yo".into(),
+            stickers: vec![s_anim, s1, s2],
+            ..Pack::default()
+        };
+        assert!(pack.is_animated());
+        let parts = export(&lib, &pack).unwrap();
+        assert_eq!(parts.len(), 1);
+
+        let d = lib.root.join("export").join(&parts[0].0);
+        let meta: serde_json::Value =
+            serde_json::from_slice(&fs::read(d.join("meta.json")).unwrap()).unwrap();
+        assert_eq!(meta["animated"], true);
+        for s in meta["stickers"].as_array().unwrap() {
+            let bytes = fs::read(d.join(s["file"].as_str().unwrap())).unwrap();
+            assert!(bytes.len() <= ANIM_MAX_BYTES);
+            let dec = webp::AnimDecoder::new(&bytes).decode().unwrap();
+            assert!(
+                dec.has_animation() && dec.len() >= 2,
+                "todos deben ser WebP animados"
+            );
+        }
+        let _ = fs::remove_dir_all(&lib.root);
+    }
+
+    #[test]
+    fn trim_frames_respects_start_and_end_window() {
+        let frames: Vec<(RgbaImage, u32)> = (0..10u8)
+            .map(|i| (RgbaImage::from_pixel(8, 8, Rgba([i * 20, 0, 0, 255])), 200))
+            .collect();
+        let trimmed = trim_frames(&frames, 400, 1200);
+        assert_eq!(trimmed.len(), 4);
+        assert_eq!(trimmed[0].0.get_pixel(0, 0)[0], 40);
     }
 
     /// RF-05: 31 stickers → dos paquetes válidos, cada sticker una sola vez y en orden.
@@ -475,7 +811,6 @@ mod tests {
         }
         assert_eq!(seen.len(), 31);
 
-        // Si falla el sticker 31 (archivo borrado), no debe sobrescribir p_1 ni dejar .tmp-p_2.
         pack.name = "NombreNuevo".into();
         let _ = fs::remove_file(lib.photo(&pack.stickers[30].id));
         let err = export(&lib, &pack).unwrap_err();
@@ -486,7 +821,6 @@ mod tests {
         assert_eq!(meta1["name"], "Prueba (1/2)");
         assert!(!lib.root.join("export/.tmp-p_2").exists());
 
-        // Reexportar con menos stickers borra la parte sobrante.
         pack.stickers.truncate(5);
         pack.icon = 0;
         assert_eq!(export(&lib, &pack).unwrap().len(), 1);
