@@ -90,6 +90,9 @@ class RustBridge {
   static String rootDir = '';
 
   static String photoPath(String id) => '$rootDir/photos/$id.png';
+  static String animPath(String id) => '$rootDir/photos/$id.webp';
+  static String mediaPath(StickerData st) =>
+      st.animated ? animPath(st.id) : photoPath(st.id);
   static String thumbPath(String id) => '$rootDir/thumbs/$id.png';
 
   static Future<(List<PackData>, String?)> init(String root) async {
@@ -209,6 +212,23 @@ class RustBridge {
     });
     return PackData.fromJson(res['pack'] as Map<String, dynamic>);
   }
+
+  static Future<(List<PackData>, int)> importBackup(String dir) async {
+    final res = await Isolate.run(
+      () => _callSync({'op': 'import_backup', 'dir': dir}),
+    );
+    final packs = (res['packs'] as List<dynamic>? ?? const [])
+        .map((e) => PackData.fromJson(e as Map<String, dynamic>))
+        .toList();
+    return (packs, (res['imported'] as num?)?.toInt() ?? 0);
+  }
+}
+
+class PendingVideo {
+  final String path;
+  final int durationMs;
+
+  const PendingVideo({required this.path, required this.durationMs});
 }
 
 class PlatformBridge {
@@ -224,8 +244,8 @@ class PlatformBridge {
     return dir.absolute.path;
   }
 
-  /// Devuelve `(rutas_importadas, fallos_en_decodificacion)`.
-  static Future<(List<String>, int)> pickPhotos() async {
+  /// Devuelve `(rutas_listas, fallos, videos_largos_por_recortar)`.
+  static Future<(List<String>, int, List<PendingVideo>)> pickPhotos() async {
     if (Platform.isAndroid) {
       final res =
           await _channel.invokeMapMethod<String, dynamic>('pickPhotos') ?? {};
@@ -233,11 +253,54 @@ class PlatformBridge {
           .map((e) => e.toString())
           .toList();
       final failed = (res['failed'] as num?)?.toInt() ?? 0;
-      return (paths, failed);
+      final videos = (res['videos'] as List<dynamic>? ?? const [])
+          .whereType<Map<dynamic, dynamic>>()
+          .map((m) => PendingVideo(
+                path: m['path']?.toString() ?? '',
+                durationMs: (m['durationMs'] as num?)?.toInt() ?? 0,
+              ))
+          .where((v) => v.path.isNotEmpty && v.durationMs > 0)
+          .toList();
+      return (paths, failed, videos);
     }
     final env = Platform.environment['STICKERFREE_PICK'] ?? '';
     final paths = env.split(':').where((s) => s.isNotEmpty).toList();
-    return (paths, 0);
+    return (paths, 0, const <PendingVideo>[]);
+  }
+
+  static Future<Uint8List?> videoFrame(String path, int timeMs) async {
+    if (!Platform.isAndroid) return null;
+    return _channel.invokeMethod<Uint8List>('videoFrame', {
+      'path': path,
+      'timeMs': timeMs,
+    });
+  }
+
+  static Future<String?> extractVideo(
+      String path, int startMs, int endMs) async {
+    if (!Platform.isAndroid) return null;
+    return _channel.invokeMethod<String>('extractVideo', {
+      'path': path,
+      'startMs': startMs,
+      'endMs': endMs,
+    });
+  }
+
+  static Future<void> deleteTempFile(String path) async {
+    if (!Platform.isAndroid) return;
+    await _channel.invokeMethod<void>('deleteTempFile', {'path': path});
+  }
+
+  /// Devuelve `true` si se guardó el respaldo, `false` si se canceló.
+  static Future<bool> exportBackup() async {
+    if (!Platform.isAndroid) return false;
+    return await _channel.invokeMethod<bool>('exportBackup') ?? false;
+  }
+
+  /// Devuelve la carpeta temporal descomprimida del respaldo, o `null` si se canceló.
+  static Future<String?> pickBackup() async {
+    if (!Platform.isAndroid) return null;
+    return _channel.invokeMethod<String>('pickBackup');
   }
 
   /// Devuelve `(status, message)` donde status es ok | unverified | none | error | cancel.

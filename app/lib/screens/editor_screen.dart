@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 import 'dart:math' as math;
 import 'dart:ui' as ui;
@@ -8,7 +9,7 @@ import '../bridge.dart';
 import '../models.dart';
 import '../theme.dart';
 
-enum _UndoControl { crop, ratio, text, textSize, textY, textColor, borderW, borderC }
+enum _UndoControl { crop, ratio, trim, text, textSize, textY, textColor, borderW, borderC }
 
 class EditorScreen extends StatefulWidget {
   final String packId;
@@ -29,8 +30,14 @@ class EditorScreen extends StatefulWidget {
 class _EditorScreenState extends State<EditorScreen> {
   static const int _undoLimit = 20;
 
-  ui.Image? _photo;
-  late StickerData _st;
+  final List<(ui.Image, int)> _frames = [];
+  final List<int> _frameStarts = [];
+  late final ValueNotifier<int> _frameIdx;
+  Timer? _playTimer;
+
+  late final ValueNotifier<StickerData> _stNotifier;
+  late final ValueNotifier<double> _borderSlider;
+  late final Listenable _canvasRepaint;
   late TextEditingController _textCtrl;
   final List<StickerData> _undo = [];
   _UndoControl? _lastControl;
@@ -38,73 +45,143 @@ class _EditorScreenState extends State<EditorScreen> {
   bool _saving = false;
   int _tab = 0; // 0 Recorte, 1 Texto, 2 Previa
   int _ratioIndex = 0;
-  bool _darkBg = false;
+  bool? _darkBg;
 
   CropHandle? _dragHandle;
   Offset? _dragStartPhoto;
   CropData? _dragStartCrop;
 
+  StickerData get _st => _stNotifier.value;
+  ui.Image? get _currentPhoto =>
+      _frames.isEmpty ? null : _frames[_frameIdx.value.clamp(0, _frames.length - 1)].$1;
+
   @override
   void initState() {
     super.initState();
-    _st = widget.sticker;
-    _textCtrl = TextEditingController(text: _st.text);
-    _loadPhoto();
+    _stNotifier = ValueNotifier(widget.sticker);
+    _borderSlider = ValueNotifier(widget.sticker.borderWidth.toDouble());
+    _frameIdx = ValueNotifier(0);
+    _canvasRepaint = Listenable.merge([_stNotifier, _frameIdx]);
+    _textCtrl = TextEditingController(text: widget.sticker.text);
+    _loadMedia();
   }
 
   @override
   void dispose() {
+    _playTimer?.cancel();
+    _stNotifier.dispose();
+    _borderSlider.dispose();
+    _frameIdx.dispose();
     _textCtrl.dispose();
-    _photo?.dispose();
+    for (final (img, _) in _frames) {
+      img.dispose();
+    }
     super.dispose();
   }
 
-  Future<void> _loadPhoto() async {
+  Future<void> _loadMedia() async {
     try {
-      final bytes = await File(RustBridge.photoPath(_st.id)).readAsBytes();
+      final bytes = await File(RustBridge.mediaPath(_st)).readAsBytes();
       final codec = await ui.instantiateImageCodec(bytes);
-      final frame = await codec.getNextFrame();
-      final img = frame.image;
+      final count = math.max(1, codec.frameCount);
+      final loaded = <(ui.Image, int)>[];
+      int acc = 0;
+      final starts = <int>[];
+      for (int i = 0; i < count; i++) {
+        final f = await codec.getNextFrame();
+        final dur = f.duration.inMilliseconds.clamp(20, 2000);
+        starts.add(acc);
+        acc += dur;
+        loaded.add((f.image, dur));
+      }
+      codec.dispose();
       if (!mounted) {
-        img.dispose();
+        for (final (img, _) in loaded) {
+          img.dispose();
+        }
         return;
       }
-      setState(() {
-        _photo = img;
-        _st = _st.copyWith(
-          crop: _st.crop.orFull(img.width.toDouble(), img.height.toDouble()),
+      _frames.addAll(loaded);
+      _frameStarts.addAll(starts);
+      final first = loaded.first.$1;
+      var updated = _st.copyWith(
+        crop: _st.crop.orFull(first.width.toDouble(), first.height.toDouble()),
+      );
+      if (updated.animated && updated.durationMs <= 0 && acc > 0) {
+        updated = updated.copyWith(
+          durationMs: acc,
+          trimStartMs: 0,
+          trimEndMs: math.min(acc, maxAnimMs),
         );
-      });
+      }
+      _stNotifier.value = updated;
+      setState(() {});
+      if (_frames.length > 1) _startPlayback();
     } catch (e) {
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(content: Text('No se pudo abrir la foto: $e')),
+          SnackBar(content: Text('No se pudo abrir el sticker: $e')),
         );
         Navigator.of(context).pop();
       }
     }
   }
 
+  int _firstFrameInTrim() {
+    final (startMs, _) = _st.trimRange();
+    for (int i = 0; i < _frameStarts.length; i++) {
+      if (_frameStarts[i] + _frames[i].$2 > startMs) return i;
+    }
+    return 0;
+  }
+
+  void _startPlayback() {
+    _playTimer?.cancel();
+    if (_frames.length <= 1) return;
+    _frameIdx.value = _firstFrameInTrim();
+    _scheduleNextFrame();
+  }
+
+  void _scheduleNextFrame() {
+    if (!mounted || _frames.length <= 1) return;
+    final idx = _frameIdx.value.clamp(0, _frames.length - 1);
+    final delay = _frames[idx].$2;
+    _playTimer = Timer(Duration(milliseconds: delay), () {
+      if (!mounted || _frames.length <= 1) return;
+      final (_, endMs) = _st.trimRange();
+      int next = idx + 1;
+      if (next >= _frames.length ||
+          (endMs > 0 && _frameStarts[next] >= endMs)) {
+        next = _firstFrameInTrim();
+      }
+      _frameIdx.value = next;
+      _scheduleNextFrame();
+    });
+  }
+
   void _pushUndo(_UndoControl control, {bool alwaysNew = false}) {
+    final wasEmpty = _undo.isEmpty;
     if (alwaysNew || _lastControl != control) {
       _undo.add(_st);
       if (_undo.length > _undoLimit) _undo.removeAt(0);
       _lastControl = control;
     }
     _dirty = true;
+    if (wasEmpty && mounted) setState(() {});
   }
 
   void _doUndo() {
     if (_undo.isEmpty) return;
-    setState(() {
-      _st = _undo.removeLast();
-      _lastControl = null;
-      _textCtrl.value = TextEditingValue(
-        text: _st.text,
-        selection: TextSelection.collapsed(offset: _st.text.length),
-      );
-      if (_undo.isEmpty) _dirty = false;
-    });
+    final prev = _undo.removeLast();
+    _lastControl = null;
+    _stNotifier.value = prev;
+    _borderSlider.value = prev.borderWidth.toDouble();
+    _textCtrl.value = TextEditingValue(
+      text: prev.text,
+      selection: TextSelection.collapsed(offset: prev.text.length),
+    );
+    if (_undo.isEmpty) _dirty = false;
+    setState(() {});
   }
 
   Future<void> _save() async {
@@ -155,7 +232,7 @@ class _EditorScreenState extends State<EditorScreen> {
   }
 
   (double, double, double) _fitPhoto(double canvasSide) {
-    final img = _photo!;
+    final img = _currentPhoto!;
     final pw = img.width.toDouble();
     final ph = img.height.toDouble();
     final s = canvasSide / math.max(pw, ph);
@@ -163,7 +240,7 @@ class _EditorScreenState extends State<EditorScreen> {
   }
 
   void _onPanStart(DragStartDetails d, double canvasSide) {
-    if (_tab != 0 || _photo == null) return;
+    if (_tab != 0 || _currentPhoto == null) return;
     final (s, ox, oy) = _fitPhoto(canvasSide);
     final px = (d.localPosition.dx - ox) / s;
     final py = (d.localPosition.dy - oy) / s;
@@ -177,23 +254,21 @@ class _EditorScreenState extends State<EditorScreen> {
   }
 
   void _onPanUpdate(DragUpdateDetails d, double canvasSide) {
-    if (_dragHandle == null || _photo == null) return;
+    if (_dragHandle == null || _currentPhoto == null) return;
     final (s, ox, oy) = _fitPhoto(canvasSide);
     final px = (d.localPosition.dx - ox) / s;
     final py = (d.localPosition.dy - oy) / s;
     final delta = Offset(px - _dragStartPhoto!.dx, py - _dragStartPhoto!.dy);
-    setState(() {
-      _st = _st.copyWith(
-        crop: _dragStartCrop!.drag(
-          _dragHandle!,
-          delta.dx,
-          delta.dy,
-          cropRatios[_ratioIndex].$2,
-          _photo!.width.toDouble(),
-          _photo!.height.toDouble(),
-        ),
-      );
-    });
+    _stNotifier.value = _st.copyWith(
+      crop: _dragStartCrop!.drag(
+        _dragHandle!,
+        delta.dx,
+        delta.dy,
+        cropRatios[_ratioIndex].$2,
+        _currentPhoto!.width.toDouble(),
+        _currentPhoto!.height.toDouble(),
+      ),
+    );
   }
 
   void _onPanEnd(DragEndDetails _) {
@@ -250,30 +325,41 @@ class _EditorScreenState extends State<EditorScreen> {
     );
   }
 
+  bool _isDarkPreview(BuildContext context) =>
+      _darkBg ?? (MediaQuery.platformBrightnessOf(context) == Brightness.dark);
+
   Widget _buildCanvas(double canvasSide) {
+    final dark = _isDarkPreview(context);
     return Center(
-      child: Semantics(
-        label: 'Lienzo del sticker',
-        image: true,
-        child: GestureDetector(
-          onPanStart: (d) => _onPanStart(d, canvasSide),
-          onPanUpdate: (d) => _onPanUpdate(d, canvasSide),
-          onPanEnd: _onPanEnd,
-          child: ClipRRect(
-            borderRadius: BorderRadius.circular(8),
-            child: SizedBox(
-              width: canvasSide,
-              height: canvasSide,
-              child: CustomPaint(
-                painter: _tab == 0
-                    ? _CropPainter(_photo!, _st.crop)
-                    : _StickerPreviewPainter(
-                        photo: _photo!,
-                        st: _st,
-                        bg: _tab == 2
-                            ? (_darkBg ? _PreviewBg.dark : _PreviewBg.light)
-                            : _PreviewBg.checker,
-                      ),
+      child: RepaintBoundary(
+        child: Semantics(
+          label: 'Lienzo del sticker',
+          image: true,
+          child: GestureDetector(
+            onPanStart: (d) => _onPanStart(d, canvasSide),
+            onPanUpdate: (d) => _onPanUpdate(d, canvasSide),
+            onPanEnd: _onPanEnd,
+            child: ClipRRect(
+              borderRadius: BorderRadius.circular(8),
+              child: SizedBox(
+                width: canvasSide,
+                height: canvasSide,
+                child: CustomPaint(
+                  painter: _tab == 0
+                      ? _CropPainter(
+                          () => _currentPhoto!,
+                          _stNotifier,
+                          _canvasRepaint,
+                        )
+                      : _StickerPreviewPainter(
+                          photoGetter: () => _currentPhoto!,
+                          stNotifier: _stNotifier,
+                          repaint: _canvasRepaint,
+                          bg: _tab == 2
+                              ? (dark ? _PreviewBg.dark : _PreviewBg.light)
+                              : _PreviewBg.checker,
+                        ),
+                ),
               ),
             ),
           ),
@@ -295,6 +381,37 @@ class _EditorScreenState extends State<EditorScreen> {
         onSelectionChanged: (s) => setState(() => _tab = s.first),
       ),
     );
+  }
+
+  void _onTrimChanged(RangeValues values) {
+    final dur = _st.durationMs;
+    if (dur <= minAnimMs) return;
+    final (oldStart, oldEnd) = _st.trimRange();
+    final minLen = math.min(minAnimMs, dur);
+    final maxLen = math.min(maxAnimMs, dur);
+
+    int start = values.start.round().clamp(0, dur);
+    int end = values.end.round().clamp(0, dur);
+
+    final startMoved = (start - oldStart).abs() >= (end - oldEnd).abs();
+    if (end - start > maxLen) {
+      if (startMoved) {
+        end = (start + maxLen).clamp(0, dur);
+      } else {
+        start = (end - maxLen).clamp(0, dur);
+      }
+    }
+    if (end - start < minLen) {
+      if (startMoved) {
+        start = (end - minLen).clamp(0, dur);
+      } else {
+        end = (start + minLen).clamp(0, dur);
+      }
+    }
+
+    _pushUndo(_UndoControl.trim);
+    _stNotifier.value = _st.copyWith(trimStartMs: start, trimEndMs: end);
+    _frameIdx.value = _firstFrameInTrim();
   }
 
   @override
@@ -332,13 +449,13 @@ class _EditorScreenState extends State<EditorScreen> {
               child: GradientButton(
                 padding:
                     const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
-                onPressed: _photo == null || _saving ? null : _save,
+                onPressed: _currentPhoto == null || _saving ? null : _save,
                 child: Text(_saving ? 'Guardando…' : 'Guardar'),
               ),
             ),
           ],
         ),
-        body: _photo == null
+        body: _currentPhoto == null
             ? const Center(child: CircularProgressIndicator())
             : LayoutBuilder(
                 builder: (context, constraints) {
@@ -394,6 +511,34 @@ class _EditorScreenState extends State<EditorScreen> {
       return Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
+          if (_st.animated && _st.durationMs > minAnimMs)
+            ValueListenableBuilder<StickerData>(
+              valueListenable: _stNotifier,
+              builder: (context, st, _) {
+                final (s, e) = st.trimRange();
+                final durSec = ((e - s) / 1000).toStringAsFixed(1);
+                final startSec = (s / 1000).toStringAsFixed(1);
+                final endSec = (e / 1000).toStringAsFixed(1);
+                final maxSec =
+                    (math.min(maxAnimMs, st.durationMs) / 1000).toStringAsFixed(1);
+                return Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      'Duración: ${startSec}s – ${endSec}s (${durSec}s · máx ${maxSec}s)',
+                      style: const TextStyle(fontWeight: FontWeight.w600),
+                    ),
+                    RangeSlider(
+                      min: 0,
+                      max: st.durationMs.toDouble(),
+                      values: RangeValues(s.toDouble(), e.toDouble()),
+                      onChanged: _onTrimChanged,
+                    ),
+                    const Divider(height: 20),
+                  ],
+                );
+              },
+            ),
           const Text(
             'Arrastra el marco para moverlo o una esquina para cambiar su tamaño.',
           ),
@@ -408,31 +553,27 @@ class _EditorScreenState extends State<EditorScreen> {
                   selected: _ratioIndex == i,
                   onSelected: (_) {
                     _pushUndo(_UndoControl.ratio, alwaysNew: true);
-                    setState(() {
-                      _ratioIndex = i;
-                      _st = _st.copyWith(
-                        crop: _st.crop.withRatio(
-                          cropRatios[i].$2,
-                          _photo!.width.toDouble(),
-                          _photo!.height.toDouble(),
-                        ),
-                      );
-                    });
+                    _stNotifier.value = _st.copyWith(
+                      crop: _st.crop.withRatio(
+                        cropRatios[i].$2,
+                        _currentPhoto!.width.toDouble(),
+                        _currentPhoto!.height.toDouble(),
+                      ),
+                    );
+                    setState(() => _ratioIndex = i);
                   },
                 ),
               ActionChip(
                 label: const Text('Restablecer'),
                 onPressed: () {
                   _pushUndo(_UndoControl.ratio, alwaysNew: true);
-                  setState(() {
-                    _ratioIndex = 0;
-                    _st = _st.copyWith(
-                      crop: CropData.full(
-                        _photo!.width.toDouble(),
-                        _photo!.height.toDouble(),
-                      ),
-                    );
-                  });
+                  _stNotifier.value = _st.copyWith(
+                    crop: CropData.full(
+                      _currentPhoto!.width.toDouble(),
+                      _currentPhoto!.height.toDouble(),
+                    ),
+                  );
+                  setState(() => _ratioIndex = 0);
                 },
               ),
             ],
@@ -442,7 +583,6 @@ class _EditorScreenState extends State<EditorScreen> {
     }
 
     if (_tab == 1) {
-      final posPct = (_st.textY * 100).round();
       return Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
@@ -457,72 +597,106 @@ class _EditorScreenState extends State<EditorScreen> {
             ),
             onChanged: (v) {
               _pushUndo(_UndoControl.text);
-              setState(() => _st = _st.copyWith(text: v));
+              _stNotifier.value = _st.copyWith(text: v);
             },
           ),
           const SizedBox(height: 12),
-          Text('Tamaño del texto (${_st.textSize.round()})'),
-          Slider(
-            min: 20,
-            max: 140,
-            divisions: 24,
-            label: '${_st.textSize.round()}',
-            semanticFormatterCallback: (v) => 'Tamaño ${v.round()}',
-            value: _st.textSize.clamp(20, 140),
-            onChanged: (v) {
-              _pushUndo(_UndoControl.textSize);
-              setState(() => _st = _st.copyWith(textSize: v));
+          ValueListenableBuilder<StickerData>(
+            valueListenable: _stNotifier,
+            builder: (context, st, _) {
+              final posPct = (st.textY * 100).round();
+              return Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text('Tamaño del texto (${st.textSize.round()})'),
+                  Slider(
+                    min: 20,
+                    max: 140,
+                    semanticFormatterCallback: (v) => 'Tamaño ${v.round()}',
+                    value: st.textSize.clamp(20, 140),
+                    onChanged: (v) {
+                      _pushUndo(_UndoControl.textSize);
+                      _stNotifier.value = st.copyWith(textSize: v);
+                    },
+                  ),
+                  Text('Posición vertical ($posPct%)'),
+                  Slider(
+                    min: 0.05,
+                    max: 0.95,
+                    semanticFormatterCallback: (v) =>
+                        'Posición ${(v * 100).round()}%',
+                    value: st.textY.clamp(0.05, 0.95),
+                    onChanged: (v) {
+                      _pushUndo(_UndoControl.textY);
+                      _stNotifier.value = st.copyWith(textY: v);
+                    },
+                  ),
+                  const Text('Color del texto'),
+                  const SizedBox(height: 6),
+                  _colorRow(st.textColor, (c) {
+                    _pushUndo(_UndoControl.textColor, alwaysNew: true);
+                    _stNotifier.value = st.copyWith(textColor: c);
+                  }),
+                  const Divider(height: 28),
+                  ValueListenableBuilder<double>(
+                    valueListenable: _borderSlider,
+                    builder: (context, bVal, _) {
+                      final bw = bVal.round();
+                      return Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(
+                            bw == 0
+                                ? 'Borde exterior: desactivado'
+                                : 'Borde exterior: $bw px',
+                          ),
+                          Slider(
+                            min: 0,
+                            max: 24,
+                            semanticFormatterCallback: (v) => v.round() == 0
+                                ? 'Sin borde'
+                                : 'Borde ${v.round()} píxeles',
+                            value: bVal.clamp(0, 24),
+                            onChanged: (v) {
+                              _pushUndo(_UndoControl.borderW);
+                              _borderSlider.value = v;
+                              final nextW = v.round();
+                              if (nextW != st.borderWidth) {
+                                _stNotifier.value =
+                                    st.copyWith(borderWidth: nextW);
+                              }
+                            },
+                          ),
+                        ],
+                      );
+                    },
+                  ),
+                  if (st.borderWidth > 0) ...[
+                    const Text('Color del borde'),
+                    const SizedBox(height: 6),
+                    _colorRow(st.borderColor, (c) {
+                      _pushUndo(_UndoControl.borderC, alwaysNew: true);
+                      _stNotifier.value = st.copyWith(borderColor: c);
+                    }),
+                  ],
+                ],
+              );
             },
           ),
-          Text('Posición vertical ($posPct%)'),
-          Slider(
-            min: 0.05,
-            max: 0.95,
-            divisions: 18,
-            label: '$posPct%',
-            semanticFormatterCallback: (v) => 'Posición ${(v * 100).round()}%',
-            value: _st.textY.clamp(0.05, 0.95),
-            onChanged: (v) {
-              _pushUndo(_UndoControl.textY);
-              setState(() => _st = _st.copyWith(textY: v));
-            },
-          ),
-          const Text('Color del texto'),
-          const SizedBox(height: 6),
-          _colorRow(_st.textColor, (c) {
-            _pushUndo(_UndoControl.textColor, alwaysNew: true);
-            setState(() => _st = _st.copyWith(textColor: c));
-          }),
-          const Divider(height: 28),
-          Text(
-            _st.borderWidth == 0
-                ? 'Borde exterior: desactivado'
-                : 'Borde exterior: ${_st.borderWidth} px',
-          ),
-          Slider(
-            min: 0,
-            max: 24,
-            divisions: 24,
-            label: _st.borderWidth == 0 ? 'Sin borde' : '${_st.borderWidth} px',
-            semanticFormatterCallback: (v) =>
-                v.round() == 0 ? 'Sin borde' : 'Borde ${v.round()} píxeles',
-            value: _st.borderWidth.toDouble().clamp(0, 24),
-            onChanged: (v) {
-              _pushUndo(_UndoControl.borderW);
-              setState(() => _st = _st.copyWith(borderWidth: v.round()));
-            },
-          ),
-          if (_st.borderWidth > 0) ...[
-            const Text('Color del borde'),
-            const SizedBox(height: 6),
-            _colorRow(_st.borderColor, (c) {
-              _pushUndo(_UndoControl.borderC, alwaysNew: true);
-              setState(() => _st = _st.copyWith(borderColor: c));
-            }),
-          ],
         ],
       );
     }
+
+    final dark = _isDarkPreview(context);
+    final stickerSide =
+        (MediaQuery.sizeOf(context).width * 0.35).clamp(125.0, 156.0);
+    final chatBg = dark ? const Color(0xFF0B141A) : const Color(0xFFECE5DD);
+    final bubbleBg =
+        dark ? const Color(0xFF202C33) : const Color(0xFFFFFFFF);
+    final bubbleText =
+        dark ? const Color(0xFFE9EDEF) : const Color(0xFF111B21);
+    final metaText =
+        dark ? const Color(0xFF8696A0) : const Color(0xFF667781);
 
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
@@ -532,24 +706,106 @@ class _EditorScreenState extends State<EditorScreen> {
             ButtonSegment(value: false, label: Text('Fondo claro')),
             ButtonSegment(value: true, label: Text('Fondo oscuro')),
           ],
-          selected: {_darkBg},
+          selected: {dark},
           onSelectionChanged: (s) => setState(() => _darkBg = s.first),
         ),
         const SizedBox(height: 12),
-        const Text('Así se verá en el chat:'),
+        const Text('Así se verá en un chat:'),
         const SizedBox(height: 8),
-        ClipRRect(
-          borderRadius: BorderRadius.circular(8),
-          child: SizedBox(
-            width: 110,
-            height: 110,
-            child: CustomPaint(
-              painter: _StickerPreviewPainter(
-                photo: _photo!,
-                st: _st,
-                bg: _darkBg ? _PreviewBg.dark : _PreviewBg.light,
+        Container(
+          width: double.infinity,
+          padding: const EdgeInsets.all(12),
+          decoration: BoxDecoration(
+            color: chatBg,
+            borderRadius: BorderRadius.circular(14),
+            border: Border.all(color: Theme.of(context).colorScheme.outline),
+          ),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              Align(
+                alignment: Alignment.centerLeft,
+                child: Container(
+                  padding:
+                      const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+                  decoration: BoxDecoration(
+                    color: bubbleBg,
+                    borderRadius: const BorderRadius.only(
+                      topLeft: Radius.circular(4),
+                      topRight: Radius.circular(12),
+                      bottomLeft: Radius.circular(12),
+                      bottomRight: Radius.circular(12),
+                    ),
+                  ),
+                  child: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    crossAxisAlignment: CrossAxisAlignment.end,
+                    children: [
+                      Text(
+                        'Jajaja no puede ser',
+                        style: TextStyle(color: bubbleText, fontSize: 15),
+                      ),
+                      const SizedBox(width: 8),
+                      Text(
+                        '12:34',
+                        style: TextStyle(color: metaText, fontSize: 11),
+                      ),
+                    ],
+                  ),
+                ),
               ),
-            ),
+              const SizedBox(height: 10),
+              Align(
+                alignment: Alignment.centerRight,
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.end,
+                  children: [
+                    RepaintBoundary(
+                      child: SizedBox(
+                        width: stickerSide,
+                        height: stickerSide,
+                        child: CustomPaint(
+                          painter: _StickerPreviewPainter(
+                            photoGetter: () => _currentPhoto!,
+                            stNotifier: _stNotifier,
+                            repaint: _canvasRepaint,
+                            bg: _PreviewBg.transparent,
+                          ),
+                        ),
+                      ),
+                    ),
+                    const SizedBox(height: 4),
+                    Container(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 6,
+                        vertical: 2,
+                      ),
+                      decoration: BoxDecoration(
+                        color: dark
+                            ? const Color(0xAA202C33)
+                            : const Color(0xBBFFFFFF),
+                        borderRadius: BorderRadius.circular(10),
+                      ),
+                      child: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          Text(
+                            '12:34',
+                            style: TextStyle(color: metaText, fontSize: 11),
+                          ),
+                          const SizedBox(width: 3),
+                          const Icon(
+                            Icons.done_all,
+                            size: 14,
+                            color: Color(0xFF53BDEB),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ],
           ),
         ),
         const SizedBox(height: 8),
@@ -561,17 +817,18 @@ class _EditorScreenState extends State<EditorScreen> {
   }
 }
 
-enum _PreviewBg { checker, light, dark }
+enum _PreviewBg { checker, light, dark, transparent }
 
 void _paintBackground(Canvas canvas, Size size, _PreviewBg bg) {
+  if (bg == _PreviewBg.transparent) return;
   if (bg == _PreviewBg.light) {
     canvas.drawRect(
-        Offset.zero & size, Paint()..color = const Color(0xFFF5F5F5));
+        Offset.zero & size, Paint()..color = const Color(0xFFECE5DD));
     return;
   }
   if (bg == _PreviewBg.dark) {
     canvas.drawRect(
-        Offset.zero & size, Paint()..color = const Color(0xFF1E1E1E));
+        Offset.zero & size, Paint()..color = const Color(0xFF0B141A));
     return;
   }
   final cell = size.width / 16;
@@ -588,13 +845,16 @@ void _paintBackground(Canvas canvas, Size size, _PreviewBg bg) {
 }
 
 class _CropPainter extends CustomPainter {
-  final ui.Image photo;
-  final CropData crop;
+  final ui.Image Function() photoGetter;
+  final ValueNotifier<StickerData> stNotifier;
 
-  _CropPainter(this.photo, this.crop);
+  _CropPainter(this.photoGetter, this.stNotifier, Listenable repaint)
+      : super(repaint: repaint);
 
   @override
   void paint(Canvas canvas, Size size) {
+    final photo = photoGetter();
+    final crop = stNotifier.value.crop;
     _paintBackground(canvas, size, _PreviewBg.checker);
     final pw = photo.width.toDouble();
     final ph = photo.height.toDouble();
@@ -606,7 +866,7 @@ class _CropPainter extends CustomPainter {
       photo,
       Rect.fromLTWH(0, 0, pw, ph),
       Rect.fromLTWH(ox, oy, pw * s, ph * s),
-      Paint()..filterQuality = FilterQuality.medium,
+      Paint()..filterQuality = FilterQuality.low,
     );
 
     final rect = Rect.fromLTWH(
@@ -645,22 +905,25 @@ class _CropPainter extends CustomPainter {
   }
 
   @override
-  bool shouldRepaint(_CropPainter old) => old.photo != photo || old.crop != crop;
+  bool shouldRepaint(_CropPainter old) => old.stNotifier != stNotifier;
 }
 
 class _StickerPreviewPainter extends CustomPainter {
-  final ui.Image photo;
-  final StickerData st;
+  final ui.Image Function() photoGetter;
+  final ValueNotifier<StickerData> stNotifier;
   final _PreviewBg bg;
 
   _StickerPreviewPainter({
-    required this.photo,
-    required this.st,
+    required this.photoGetter,
+    required this.stNotifier,
+    required Listenable repaint,
     required this.bg,
-  });
+  }) : super(repaint: repaint);
 
   @override
   void paint(Canvas canvas, Size size) {
+    final photo = photoGetter();
+    final st = stNotifier.value;
     _paintBackground(canvas, size, bg);
     final pw = photo.width.toDouble();
     final ph = photo.height.toDouble();
@@ -681,12 +944,11 @@ class _StickerPreviewPainter extends CustomPainter {
     );
 
     if (st.borderWidth > 0) {
-      final dirs = st.borderWidth > 10 ? 16 : 8;
       final bPaint = Paint()
         ..colorFilter = ColorFilter.mode(Color(st.borderColor), BlendMode.srcIn)
-        ..filterQuality = FilterQuality.low;
-      for (int a = 0; a < dirs; a++) {
-        final rad = a * 2 * math.pi / dirs;
+        ..filterQuality = FilterQuality.none;
+      for (int a = 0; a < 8; a++) {
+        final rad = a * math.pi / 4;
         final off = Offset(math.cos(rad) * padPx, math.sin(rad) * padPx);
         canvas.drawImageRect(photo, src, dst.shift(off), bPaint);
       }
@@ -696,7 +958,7 @@ class _StickerPreviewPainter extends CustomPainter {
       photo,
       src,
       dst,
-      Paint()..filterQuality = FilterQuality.medium,
+      Paint()..filterQuality = FilterQuality.low,
     );
 
     if (st.text.trim().isNotEmpty) {
@@ -752,5 +1014,5 @@ class _StickerPreviewPainter extends CustomPainter {
 
   @override
   bool shouldRepaint(_StickerPreviewPainter old) =>
-      old.photo != photo || old.st != st || old.bg != bg;
+      old.stNotifier != stNotifier || old.bg != bg;
 }

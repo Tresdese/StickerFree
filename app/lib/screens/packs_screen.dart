@@ -142,14 +142,23 @@ class _PacksScreenState extends State<PacksScreen> {
     return Scaffold(
       appBar: AppBar(
         flexibleSpace: gradientAppBarBg(),
-        title: const Text('Mis paquetes'),
+        title: const Row(
+          children: [
+            AppLogo(size: 28),
+            SizedBox(width: 10),
+            Text('Mis paquetes'),
+          ],
+        ),
         actions: [
           IconButton(
             tooltip: 'Ajustes',
             icon: const Icon(Icons.settings_outlined),
-            onPressed: () => Navigator.of(context).push(
-              MaterialPageRoute<void>(builder: (_) => const SettingsScreen()),
-            ),
+            onPressed: () async {
+              await Navigator.of(context).push(
+                MaterialPageRoute<void>(builder: (_) => const SettingsScreen()),
+              );
+              await _reload();
+            },
           ),
         ],
       ),
@@ -173,6 +182,8 @@ class _PacksScreenState extends State<PacksScreen> {
                       child: Column(
                         mainAxisSize: MainAxisSize.min,
                         children: [
+                          const AppLogo(size: 88, withBadge: true),
+                          const SizedBox(height: 16),
                           const Text(
                             'Todavía no tienes paquetes.',
                             style: TextStyle(fontSize: 16),
