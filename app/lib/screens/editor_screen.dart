@@ -551,6 +551,14 @@ class _EditorScreenState extends State<EditorScreen> {
       );
     }
 
+    final chatBg = _darkBg ? const Color(0xFF0B141A) : const Color(0xFFECE5DD);
+    final bubbleBg =
+        _darkBg ? const Color(0xFF202C33) : const Color(0xFFFFFFFF);
+    final bubbleText =
+        _darkBg ? const Color(0xFFE9EDEF) : const Color(0xFF111B21);
+    final metaText =
+        _darkBg ? const Color(0xFF8696A0) : const Color(0xFF667781);
+
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
@@ -563,22 +571,101 @@ class _EditorScreenState extends State<EditorScreen> {
           onSelectionChanged: (s) => setState(() => _darkBg = s.first),
         ),
         const SizedBox(height: 12),
-        const Text('Así se verá en el chat:'),
+        const Text('Así se verá en un chat:'),
         const SizedBox(height: 8),
-        RepaintBoundary(
-          child: ClipRRect(
-            borderRadius: BorderRadius.circular(8),
-            child: SizedBox(
-              width: 110,
-              height: 110,
-              child: CustomPaint(
-                painter: _StickerPreviewPainter(
-                  photo: _photo!,
-                  stNotifier: _stNotifier,
-                  bg: _darkBg ? _PreviewBg.dark : _PreviewBg.light,
+        Container(
+          width: double.infinity,
+          padding: const EdgeInsets.all(12),
+          decoration: BoxDecoration(
+            color: chatBg,
+            borderRadius: BorderRadius.circular(14),
+            border: Border.all(color: Theme.of(context).colorScheme.outline),
+          ),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              Align(
+                alignment: Alignment.centerLeft,
+                child: Container(
+                  padding:
+                      const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+                  decoration: BoxDecoration(
+                    color: bubbleBg,
+                    borderRadius: const BorderRadius.only(
+                      topLeft: Radius.circular(4),
+                      topRight: Radius.circular(12),
+                      bottomLeft: Radius.circular(12),
+                      bottomRight: Radius.circular(12),
+                    ),
+                  ),
+                  child: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    crossAxisAlignment: CrossAxisAlignment.end,
+                    children: [
+                      Text(
+                        'Jajaja no puede ser',
+                        style: TextStyle(color: bubbleText, fontSize: 14),
+                      ),
+                      const SizedBox(width: 8),
+                      Text(
+                        '12:34',
+                        style: TextStyle(color: metaText, fontSize: 11),
+                      ),
+                    ],
+                  ),
                 ),
               ),
-            ),
+              const SizedBox(height: 10),
+              Align(
+                alignment: Alignment.centerRight,
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.end,
+                  children: [
+                    RepaintBoundary(
+                      child: SizedBox(
+                        width: 144,
+                        height: 144,
+                        child: CustomPaint(
+                          painter: _StickerPreviewPainter(
+                            photo: _photo!,
+                            stNotifier: _stNotifier,
+                            bg: _PreviewBg.transparent,
+                          ),
+                        ),
+                      ),
+                    ),
+                    const SizedBox(height: 4),
+                    Container(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 6,
+                        vertical: 2,
+                      ),
+                      decoration: BoxDecoration(
+                        color: _darkBg
+                            ? const Color(0xAA202C33)
+                            : const Color(0xBBFFFFFF),
+                        borderRadius: BorderRadius.circular(10),
+                      ),
+                      child: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          Text(
+                            '12:34',
+                            style: TextStyle(color: metaText, fontSize: 11),
+                          ),
+                          const SizedBox(width: 3),
+                          const Icon(
+                            Icons.done_all,
+                            size: 14,
+                            color: Color(0xFF53BDEB),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ],
           ),
         ),
         const SizedBox(height: 8),
@@ -590,17 +677,18 @@ class _EditorScreenState extends State<EditorScreen> {
   }
 }
 
-enum _PreviewBg { checker, light, dark }
+enum _PreviewBg { checker, light, dark, transparent }
 
 void _paintBackground(Canvas canvas, Size size, _PreviewBg bg) {
+  if (bg == _PreviewBg.transparent) return;
   if (bg == _PreviewBg.light) {
     canvas.drawRect(
-        Offset.zero & size, Paint()..color = const Color(0xFFF5F5F5));
+        Offset.zero & size, Paint()..color = const Color(0xFFECE5DD));
     return;
   }
   if (bg == _PreviewBg.dark) {
     canvas.drawRect(
-        Offset.zero & size, Paint()..color = const Color(0xFF1E1E1E));
+        Offset.zero & size, Paint()..color = const Color(0xFF0B141A));
     return;
   }
   final cell = size.width / 16;
