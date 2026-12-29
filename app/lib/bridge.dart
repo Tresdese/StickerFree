@@ -212,6 +212,16 @@ class RustBridge {
     });
     return PackData.fromJson(res['pack'] as Map<String, dynamic>);
   }
+
+  static Future<(List<PackData>, int)> importBackup(String dir) async {
+    final res = await Isolate.run(
+      () => _callSync({'op': 'import_backup', 'dir': dir}),
+    );
+    final packs = (res['packs'] as List<dynamic>? ?? const [])
+        .map((e) => PackData.fromJson(e as Map<String, dynamic>))
+        .toList();
+    return (packs, (res['imported'] as num?)?.toInt() ?? 0);
+  }
 }
 
 class PendingVideo {
@@ -279,6 +289,18 @@ class PlatformBridge {
   static Future<void> deleteTempFile(String path) async {
     if (!Platform.isAndroid) return;
     await _channel.invokeMethod<void>('deleteTempFile', {'path': path});
+  }
+
+  /// Devuelve `true` si se guardó el respaldo, `false` si se canceló.
+  static Future<bool> exportBackup() async {
+    if (!Platform.isAndroid) return false;
+    return await _channel.invokeMethod<bool>('exportBackup') ?? false;
+  }
+
+  /// Devuelve la carpeta temporal descomprimida del respaldo, o `null` si se canceló.
+  static Future<String?> pickBackup() async {
+    if (!Platform.isAndroid) return null;
+    return _channel.invokeMethod<String>('pickBackup');
   }
 
   /// Devuelve `(status, message)` donde status es ok | unverified | none | error | cancel.
