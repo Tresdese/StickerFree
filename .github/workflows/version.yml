@@ -1,15 +1,22 @@
-# GitFlow: un PR de release/* o hotfix/* hacia main (o ejecución manual) compila el APK;
-# la etiqueta vX.Y.Z puesta en main, además, lo publica en Releases.
-name: Versión
+# GitFlow:
+# - Push a develop: corre pruebas, compila el APK y reemplaza el borrador «prueba-develop» en Releases.
+# - PR de release/* o hotfix/* a main: valida versión, corre pruebas y compila el APK como artefacto.
+# - Etiqueta vX.Y.Z en main: publica la versión oficial en Releases.
+name: Versión y APK
 on:
+  push:
+    branches: [develop]
+    tags: ["v*"]
   pull_request:
     branches: [main]
-  push:
-    tags: ["v*"]
   workflow_dispatch:
 
 permissions:
   contents: read
+
+concurrency:
+  group: version-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
   numero:
@@ -25,10 +32,11 @@ jobs:
         id: version
         env:
           EVENT: ${{ github.event_name }}
+          REF_TYPE: ${{ github.ref_type }}
           REF: ${{ github.head_ref || github.ref_name }}
         run: |
           app=$(sed -n 's/^version: *\([^+ ]*\).*/\1/p' app/pubspec.yaml)
-          if [ "$EVENT" != "workflow_dispatch" ]; then
+          if [ "$EVENT" = "pull_request" ] || [ "$REF_TYPE" = "tag" ]; then
             pedida=${REF##*/}
             pedida=${pedida#v}
             if [ "$pedida" != "$app" ]; then
@@ -45,14 +53,12 @@ jobs:
             exit 1
           fi
 
-  # En los PR ya las ejecuta pruebas.yml.
   pruebas:
-    if: github.ref_type == 'tag' || github.event_name == 'workflow_dispatch'
     needs: numero
     uses: ./.github/workflows/pruebas.yml
 
   android:
-    needs: numero
+    needs: [numero, pruebas]
     runs-on: ubuntu-24.04
     timeout-minutes: 40
     env:
@@ -75,17 +81,15 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: rust -> target
-      - name: Clave de firma
-        if: github.ref_type == 'tag'
+      - name: Llave fija para firmar el APK
+        # Si existe el secreto, firma siempre con la misma clave para actualizar encima sin desinstalar.
         env:
-          CLAVE: ${{ secrets.ANDROID_KEYSTORE_B64 }}
+          LLAVE: ${{ secrets.ANDROID_KEYSTORE_B64 }}
         run: |
-          if [ -z "$CLAVE" ]; then
-            echo "::error::Falta el secreto ANDROID_KEYSTORE_B64"
-            exit 1
+          if [ -n "$LLAVE" ]; then
+            mkdir -p ~/.android
+            printf '%s' "$LLAVE" | base64 -d > ~/.android/debug.keystore
           fi
-          mkdir -p ~/.android
-          printf '%s' "$CLAVE" | base64 -d > ~/.android/debug.keystore
       - name: Compilar núcleo Rust (arm64-v8a)
         working-directory: rust
         run: |
@@ -104,8 +108,11 @@ jobs:
           if-no-files-found: error
 
   publicar:
-    if: github.ref_type == 'tag'
-    needs: [pruebas, android]
+    if: github.ref_type == 'tag' || github.ref == 'refs/heads/develop'
+    needs: [numero, android]
+    concurrency:
+      group: release-${{ github.ref }}
+      cancel-in-progress: false
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
@@ -118,6 +125,19 @@ jobs:
       - name: Publicar en Releases
         env:
           GH_TOKEN: ${{ github.token }}
+          REF_TYPE: ${{ github.ref_type }}
+          VERSION: ${{ needs.numero.outputs.version }}
         run: |
-          gh release create "$GITHUB_REF_NAME" binarios/* --repo "$GITHUB_REPOSITORY" \
-            --title "StickerFree $GITHUB_REF_NAME" --generate-notes --verify-tag
+          if [ "$REF_TYPE" = "tag" ]; then
+            gh release create "$GITHUB_REF_NAME" binarios/* --repo "$GITHUB_REPOSITORY" \
+              --title "StickerFree $GITHUB_REF_NAME" --generate-notes --verify-tag
+          else
+            # Un solo borrador en develop, reemplazado en cada actualización para probar en el teléfono.
+            gh api "repos/${{ github.repository }}/releases" --paginate \
+              --jq '.[] | select(.draft and .tag_name == "prueba-develop") | .id' |
+              xargs -r -I{} gh api -X DELETE "repos/${{ github.repository }}/releases/{}"
+            gh release create prueba-develop binarios/* --draft \
+              --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
+              --title "StickerFree develop ($VERSION · ${GITHUB_SHA::7})" \
+              --notes "Borrador de prueba desde develop (${GITHUB_SHA::7})."
+          fi
