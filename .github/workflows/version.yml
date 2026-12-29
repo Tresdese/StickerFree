@@ -1,14 +1,13 @@
-# GitFlow:
-# - Push a develop: corre pruebas, compila el APK y reemplaza el borrador «prueba-develop» en Releases.
-# - PR de release/* o hotfix/* a main: valida versión, corre pruebas y compila el APK como artefacto.
-# - Etiqueta vX.Y.Z en main: publica la versión oficial en Releases.
+# GitFlow (estilo PartyEars):
+# - Push/merge a main: corre pruebas, compila el APK y publica un Release público.
+# - Push/merge a develop: corre pruebas, compila el APK y reemplaza el borrador «prueba-develop».
+# - Pull request a main o develop: corre pruebas y compila el APK sin publicar nada.
 name: Versión y APK
 on:
   push:
-    branches: [develop]
-    tags: ["v*"]
+    branches: [main, develop]
   pull_request:
-    branches: [main]
+    branches: [main, develop]
   workflow_dispatch:
 
 permissions:
@@ -26,32 +25,11 @@ jobs:
       version: ${{ steps.version.outputs.version }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          fetch-depth: 0
-      - name: Leer y validar versión de pubspec.yaml
+      - name: Leer versión de pubspec.yaml
         id: version
-        env:
-          EVENT: ${{ github.event_name }}
-          REF_TYPE: ${{ github.ref_type }}
-          REF: ${{ github.head_ref || github.ref_name }}
         run: |
           app=$(sed -n 's/^version: *\([^+ ]*\).*/\1/p' app/pubspec.yaml)
-          if [ "$EVENT" = "pull_request" ] || [ "$REF_TYPE" = "tag" ]; then
-            pedida=${REF##*/}
-            pedida=${pedida#v}
-            if [ "$pedida" != "$app" ]; then
-              echo "::error::$REF no coincide con la versión $app de app/pubspec.yaml"
-              exit 1
-            fi
-          fi
           echo "version=$app" >> "$GITHUB_OUTPUT"
-      - name: La etiqueta está en main
-        if: github.ref_type == 'tag'
-        run: |
-          if ! git merge-base --is-ancestor "$GITHUB_SHA" origin/main; then
-            echo "::error::La etiqueta debe ponerse en main, después de fusionar la versión"
-            exit 1
-          fi
 
   pruebas:
     needs: numero
@@ -108,7 +86,7 @@ jobs:
           if-no-files-found: error
 
   publicar:
-    if: github.ref_type == 'tag' || github.ref == 'refs/heads/develop'
+    if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/develop')
     needs: [numero, android]
     concurrency:
       group: release-${{ github.ref }}
@@ -125,12 +103,13 @@ jobs:
       - name: Publicar en Releases
         env:
           GH_TOKEN: ${{ github.token }}
-          REF_TYPE: ${{ github.ref_type }}
           VERSION: ${{ needs.numero.outputs.version }}
         run: |
-          if [ "$REF_TYPE" = "tag" ]; then
-            gh release create "$GITHUB_REF_NAME" binarios/* --repo "$GITHUB_REPOSITORY" \
-              --title "StickerFree $GITHUB_REF_NAME" --generate-notes --verify-tag
+          if [ "$GITHUB_REF_NAME" = "main" ]; then
+            gh release create "v$VERSION-${{ github.run_number }}" binarios/* \
+              --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
+              --title "StickerFree v$VERSION (${GITHUB_SHA::7})" \
+              --notes "APK compilado automáticamente desde main (${GITHUB_SHA::7})."
           else
             # Un solo borrador en develop, reemplazado en cada actualización para probar en el teléfono.
             gh api "repos/${{ github.repository }}/releases" --paginate \
