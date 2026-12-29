@@ -39,7 +39,7 @@ class _EditorScreenState extends State<EditorScreen> {
   bool _saving = false;
   int _tab = 0; // 0 Recorte, 1 Texto, 2 Previa
   int _ratioIndex = 0;
-  bool _darkBg = false;
+  bool? _darkBg;
 
   CropHandle? _dragHandle;
   Offset? _dragStartPhoto;
@@ -257,7 +257,11 @@ class _EditorScreenState extends State<EditorScreen> {
     );
   }
 
+  bool _isDarkPreview(BuildContext context) =>
+      _darkBg ?? (MediaQuery.platformBrightnessOf(context) == Brightness.dark);
+
   Widget _buildCanvas(double canvasSide) {
+    final dark = _isDarkPreview(context);
     return Center(
       child: RepaintBoundary(
         child: Semantics(
@@ -279,7 +283,7 @@ class _EditorScreenState extends State<EditorScreen> {
                           photo: _photo!,
                           stNotifier: _stNotifier,
                           bg: _tab == 2
-                              ? (_darkBg ? _PreviewBg.dark : _PreviewBg.light)
+                              ? (dark ? _PreviewBg.dark : _PreviewBg.light)
                               : _PreviewBg.checker,
                         ),
                 ),
@@ -551,13 +555,16 @@ class _EditorScreenState extends State<EditorScreen> {
       );
     }
 
-    final chatBg = _darkBg ? const Color(0xFF0B141A) : const Color(0xFFECE5DD);
+    final dark = _isDarkPreview(context);
+    final stickerSide =
+        (MediaQuery.sizeOf(context).width * 0.35).clamp(125.0, 156.0);
+    final chatBg = dark ? const Color(0xFF0B141A) : const Color(0xFFECE5DD);
     final bubbleBg =
-        _darkBg ? const Color(0xFF202C33) : const Color(0xFFFFFFFF);
+        dark ? const Color(0xFF202C33) : const Color(0xFFFFFFFF);
     final bubbleText =
-        _darkBg ? const Color(0xFFE9EDEF) : const Color(0xFF111B21);
+        dark ? const Color(0xFFE9EDEF) : const Color(0xFF111B21);
     final metaText =
-        _darkBg ? const Color(0xFF8696A0) : const Color(0xFF667781);
+        dark ? const Color(0xFF8696A0) : const Color(0xFF667781);
 
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
@@ -567,7 +574,7 @@ class _EditorScreenState extends State<EditorScreen> {
             ButtonSegment(value: false, label: Text('Fondo claro')),
             ButtonSegment(value: true, label: Text('Fondo oscuro')),
           ],
-          selected: {_darkBg},
+          selected: {dark},
           onSelectionChanged: (s) => setState(() => _darkBg = s.first),
         ),
         const SizedBox(height: 12),
@@ -604,7 +611,7 @@ class _EditorScreenState extends State<EditorScreen> {
                     children: [
                       Text(
                         'Jajaja no puede ser',
-                        style: TextStyle(color: bubbleText, fontSize: 14),
+                        style: TextStyle(color: bubbleText, fontSize: 15),
                       ),
                       const SizedBox(width: 8),
                       Text(
@@ -623,8 +630,8 @@ class _EditorScreenState extends State<EditorScreen> {
                   children: [
                     RepaintBoundary(
                       child: SizedBox(
-                        width: 144,
-                        height: 144,
+                        width: stickerSide,
+                        height: stickerSide,
                         child: CustomPaint(
                           painter: _StickerPreviewPainter(
                             photo: _photo!,
@@ -641,7 +648,7 @@ class _EditorScreenState extends State<EditorScreen> {
                         vertical: 2,
                       ),
                       decoration: BoxDecoration(
-                        color: _darkBg
+                        color: dark
                             ? const Color(0xAA202C33)
                             : const Color(0xBBFFFFFF),
                         borderRadius: BorderRadius.circular(10),
