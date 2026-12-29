@@ -291,6 +291,11 @@ class PlatformBridge {
     await _channel.invokeMethod<void>('deleteTempFile', {'path': path});
   }
 
+  static Future<void> cancelVideoExtract() async {
+    if (!Platform.isAndroid) return;
+    await _channel.invokeMethod<void>('cancelVideoExtract');
+  }
+
   /// Devuelve `true` si se guardó el respaldo, `false` si se canceló.
   static Future<bool> exportBackup() async {
     if (!Platform.isAndroid) return false;

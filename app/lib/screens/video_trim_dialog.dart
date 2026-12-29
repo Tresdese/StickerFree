@@ -24,6 +24,7 @@ class _VideoTrimDialogState extends State<VideoTrimDialog> {
   Uint8List? _previewBytes;
   Timer? _debounce;
   bool _extracting = false;
+  bool _cancelled = false;
 
   @override
   void initState() {
@@ -87,12 +88,17 @@ class _VideoTrimDialogState extends State<VideoTrimDialog> {
     setState(() => _extracting = true);
     final outPath =
         await PlatformBridge.extractVideo(widget.video.path, _startMs, _endMs);
-    if (mounted) Navigator.of(context).pop(outPath);
+    if (mounted && !_cancelled) Navigator.of(context).pop(outPath);
   }
 
   Future<void> _cancel() async {
-    if (_extracting) return;
-    await PlatformBridge.deleteTempFile(widget.video.path);
+    if (_cancelled) return;
+    _cancelled = true;
+    if (_extracting) {
+      await PlatformBridge.cancelVideoExtract();
+    } else {
+      await PlatformBridge.deleteTempFile(widget.video.path);
+    }
     if (mounted) Navigator.of(context).pop(null);
   }
 
@@ -167,7 +173,7 @@ class _VideoTrimDialogState extends State<VideoTrimDialog> {
         ),
         actions: [
           TextButton(
-            onPressed: _extracting ? null : _cancel,
+            onPressed: _cancel,
             child: const Text('Cancelar'),
           ),
           GradientButton(

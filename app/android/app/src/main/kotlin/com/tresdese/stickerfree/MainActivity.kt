@@ -32,6 +32,8 @@ class MainActivity : FlutterActivity() {
     private var pendingWhatsApp: MethodChannel.Result? = null
     private var pendingBackup: MethodChannel.Result? = null
     private var addingId: String = ""
+    @Volatile
+    private var cancelExtract: Boolean = false
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
@@ -65,6 +67,10 @@ class MainActivity : FlutterActivity() {
                     "deleteTempFile" -> {
                         val path = call.argument<String>("path") ?: ""
                         deleteIfImportTemp(path)
+                        result.success(null)
+                    }
+                    "cancelVideoExtract" -> {
+                        cancelExtract = true
                         result.success(null)
                     }
                     "exportBackup" -> startExportBackup(result)
@@ -345,35 +351,84 @@ class MainActivity : FlutterActivity() {
         }
     }
 
+    private fun saveScaledFrameJpeg(bmp: Bitmap, outFile: File) {
+        val side = maxOf(bmp.width, bmp.height)
+        val scaled = if (side > 512) {
+            val w = maxOf(1, bmp.width * 512 / side)
+            val h = maxOf(1, bmp.height * 512 / side)
+            Bitmap.createScaledBitmap(bmp, w, h, true)
+        } else {
+            bmp
+        }
+        outFile.outputStream().use { scaled.compress(Bitmap.CompressFormat.JPEG, 85, it) }
+        if (scaled !== bmp) scaled.recycle()
+    }
+
     private fun extractVideoRange(path: String, startMs: Long, endMs: Long): String? {
+        cancelExtract = false
         val importDir = File(filesDir, "import").apply { mkdirs() }
         val outDir = File(importDir, "vid_${System.nanoTime()}").apply { mkdirs() }
         val retriever = MediaMetadataRetriever()
         return try {
             retriever.setDataSource(path)
-            val clampedEnd = minOf(endMs, startMs + 6_000L)
-            val stepMs = 100L // 10 fps
+            val durMs = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)
+                ?.toLongOrNull() ?: 0L
+            val totalFrames = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_FRAME_COUNT)
+                ?.toIntOrNull() ?: 0
+            val safeStart = maxOf(0L, startMs)
+            val clampedEnd = minOf(if (durMs > 0L) minOf(endMs, durMs) else endMs, safeStart + 6_000L)
+            val spanMs = maxOf(1L, clampedEnd - safeStart)
+            // 8 fps (máx. 48 fotogramas en 6 s): fluido para stickers, rápido de extraer y cabe en 500 KB.
+            val targetFrames = maxOf(2, (spanMs / 125L).toInt().coerceAtMost(48))
             var idx = 0
-            var tMs = maxOf(0L, startMs)
-            while (tMs < clampedEnd) {
-                val bmp = retriever.getScaledFrameAtTime(
-                    tMs * 1000L,
-                    MediaMetadataRetriever.OPTION_CLOSEST,
-                    512,
-                    512,
-                )
-                if (bmp != null) {
-                    val frameFile = File(outDir, String.format("%04d.png", idx))
-                    frameFile.outputStream().use { bmp.compress(Bitmap.CompressFormat.PNG, 90, it) }
-                    bmp.recycle()
-                    idx++
+
+            if (totalFrames > 0 && durMs > 0L) {
+                // Decodificación secuencial por bloques (API 28+): evita re-decodificar desde el keyframe en cada frame.
+                val startFrame = ((safeStart * totalFrames) / durMs).toInt().coerceIn(0, totalFrames - 1)
+                val endFrame = ((clampedEnd * totalFrames) / durMs).toInt().coerceIn(startFrame + 1, totalFrames)
+                val stride = maxOf(1, (endFrame - startFrame) / targetFrames)
+                var pos = startFrame
+                while (pos < endFrame && idx < 60 && !cancelExtract) {
+                    val count = minOf(12, endFrame - pos)
+                    val chunk = retriever.getFramesAtIndex(pos, count)
+                    for (i in chunk.indices) {
+                        val bmp = chunk[i]
+                        if (!cancelExtract && (pos + i - startFrame) % stride == 0 && idx < 60) {
+                            saveScaledFrameJpeg(bmp, File(outDir, String.format("%04d.jpg", idx)))
+                            idx++
+                        }
+                        bmp.recycle()
+                    }
+                    pos += count
                 }
-                tMs += stepMs
+            } else {
+                // Respaldo si el contenedor no reporta el conteo de fotogramas.
+                val stepMs = maxOf(125L, spanMs / targetFrames)
+                var tMs = safeStart
+                while (tMs < clampedEnd && idx < 60 && !cancelExtract) {
+                    val bmp = retriever.getScaledFrameAtTime(
+                        tMs * 1000L,
+                        MediaMetadataRetriever.OPTION_CLOSEST_SYNC,
+                        512,
+                        512,
+                    )
+                    if (bmp != null) {
+                        if (!cancelExtract) {
+                            saveScaledFrameJpeg(bmp, File(outDir, String.format("%04d.jpg", idx)))
+                            idx++
+                        }
+                        bmp.recycle()
+                    }
+                    tMs += stepMs
+                }
             }
-            if (idx == 0) {
+
+            if (cancelExtract || idx == 0) {
                 outDir.deleteRecursively()
                 null
             } else {
+                val delayMs = (spanMs / idx).coerceIn(50L, 500L)
+                File(outDir, "delay.txt").writeText(delayMs.toString())
                 outDir.path
             }
         } catch (e: Exception) {

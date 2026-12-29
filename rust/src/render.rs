@@ -406,16 +406,21 @@ fn save_imported_animation(
 /// Copia una foto, GIF, WebP animado o carpeta de fotogramas de video a la biblioteca.
 pub fn import_photo(lib: &Library, path: &Path) -> image::ImageResult<Sticker> {
     if path.is_dir() {
+        let delay_ms: u32 = fs::read_to_string(path.join("delay.txt"))
+            .ok()
+            .and_then(|s| s.trim().parse::<u32>().ok())
+            .map(|d| d.clamp(MIN_FRAME_MS, 500))
+            .unwrap_or(100);
         let mut entries: Vec<PathBuf> = fs::read_dir(path)?
             .flatten()
             .map(|e| e.path())
-            .filter(|p| p.is_file())
+            .filter(|p| p.is_file() && p.file_name().and_then(|n| n.to_str()) != Some("delay.txt"))
             .collect();
         entries.sort();
         let mut frames = Vec::with_capacity(entries.len().min(MAX_IMPORT_FRAMES));
         for p in entries.into_iter().take(MAX_IMPORT_FRAMES) {
             if let Ok(img) = image::open(&p) {
-                frames.push((img.to_rgba8(), 100));
+                frames.push((img.to_rgba8(), delay_ms));
             }
         }
         if frames.len() >= 2 {
