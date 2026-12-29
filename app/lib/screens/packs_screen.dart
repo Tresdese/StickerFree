@@ -153,9 +153,12 @@ class _PacksScreenState extends State<PacksScreen> {
           IconButton(
             tooltip: 'Ajustes',
             icon: const Icon(Icons.settings_outlined),
-            onPressed: () => Navigator.of(context).push(
-              MaterialPageRoute<void>(builder: (_) => const SettingsScreen()),
-            ),
+            onPressed: () async {
+              await Navigator.of(context).push(
+                MaterialPageRoute<void>(builder: (_) => const SettingsScreen()),
+              );
+              await _reload();
+            },
           ),
         ],
       ),

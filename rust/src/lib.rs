@@ -57,6 +57,9 @@ enum Request {
         pack_id: String,
         status: String,
     },
+    ImportBackup {
+        dir: String,
+    },
 }
 
 #[derive(Serialize)]
@@ -82,6 +85,8 @@ enum Response {
         failed: Option<usize>,
         #[serde(skip_serializing_if = "Option::is_none")]
         icon_changed: Option<bool>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        imported: Option<usize>,
     },
     Err {
         ok: bool,
@@ -100,6 +105,7 @@ fn ok_packs(packs: Vec<Pack>, warning: Option<String>) -> Response {
         warning,
         failed: None,
         icon_changed: None,
+        imported: None,
     }
 }
 
@@ -112,6 +118,7 @@ fn ok_pack(pack: Pack) -> Response {
         warning: None,
         failed: None,
         icon_changed: None,
+        imported: None,
     }
 }
 
@@ -255,6 +262,7 @@ fn handle(req: Request) -> Response {
                 warning: None,
                 failed: Some(failed),
                 icon_changed: None,
+                imported: None,
             }
         }
         Request::MoveSticker {
@@ -338,6 +346,7 @@ fn handle(req: Request) -> Response {
                 warning: None,
                 failed: None,
                 icon_changed: Some(icon_changed && !lib.packs[pos].stickers.is_empty()),
+                imported: None,
             }
         }
         Request::SaveSticker {
@@ -412,6 +421,7 @@ fn handle(req: Request) -> Response {
                     warning: None,
                     failed: None,
                     icon_changed: None,
+                    imported: None,
                 },
                 Err((msg, bad_index)) => Response::Err {
                     ok: false,
@@ -440,6 +450,76 @@ fn handle(req: Request) -> Response {
                 render::remove_exports(lib, &id);
             }
             ok_pack(lib.packs[pos].clone())
+        }
+        Request::ImportBackup { dir } => {
+            let src_dir = PathBuf::from(&dir);
+            let res = (|| -> Result<(Vec<Pack>, usize), String> {
+                let bytes = std::fs::read(src_dir.join("library.json")).map_err(|_| {
+                    "El archivo no es un respaldo válido de StickerFree.".to_string()
+                })?;
+                let incoming: Vec<Pack> = serde_json::from_slice(&bytes).map_err(|_| {
+                    "El respaldo está dañado o tiene un formato inválido.".to_string()
+                })?;
+
+                let mut guard = LIB.lock().unwrap();
+                let Some(lib) = guard.as_mut() else {
+                    return Err("Biblioteca no inicializada".into());
+                };
+
+                let mut imported = 0usize;
+                for mut pack in incoming {
+                    if lib.packs.iter().any(|p| p.id == pack.id) {
+                        continue;
+                    }
+                    let mut valid_stickers = Vec::new();
+                    for st in pack.stickers {
+                        let media_ok = if st.animated {
+                            let s = src_dir.join("photos").join(format!("{}.webp", st.id));
+                            s.is_file() && std::fs::copy(&s, lib.anim(&st.id)).is_ok()
+                        } else {
+                            let s = src_dir.join("photos").join(format!("{}.png", st.id));
+                            s.is_file() && std::fs::copy(&s, lib.photo(&st.id)).is_ok()
+                        };
+                        if !media_ok {
+                            continue;
+                        }
+                        let src_thumb = src_dir.join("thumbs").join(format!("{}.png", st.id));
+                        if src_thumb.is_file() {
+                            let _ = std::fs::copy(&src_thumb, lib.thumb(&st.id));
+                        } else if let Ok(img) = render::render(lib, &st) {
+                            let _ = render::save_thumb(lib, &st, &img);
+                        }
+                        valid_stickers.push(st);
+                    }
+                    pack.stickers = valid_stickers;
+                    if pack.icon >= pack.stickers.len() {
+                        pack.icon = 0;
+                    }
+                    pack.added = false;
+                    pack.dirty = false;
+                    lib.packs.push(pack);
+                    imported += 1;
+                }
+                if imported > 0 {
+                    lib.save()
+                        .map_err(|e| format!("No se pudo guardar la biblioteca: {e}"))?;
+                }
+                Ok((lib.packs.clone(), imported))
+            })();
+            let _ = std::fs::remove_dir_all(&src_dir);
+            match res {
+                Ok((packs, imported)) => Response::Ok {
+                    ok: true,
+                    packs: Some(packs),
+                    pack: None,
+                    parts: None,
+                    warning: None,
+                    failed: None,
+                    icon_changed: None,
+                    imported: Some(imported),
+                },
+                Err(m) => err(m),
+            }
         }
     }
 }
