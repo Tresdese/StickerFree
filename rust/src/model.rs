@@ -10,6 +10,9 @@ pub const MAX_STICKERS: usize = 30;
 pub const NAME_MAX: usize = 128;
 /// Límite documentado por WhatsApp para Android: 10 paquetes por app.
 pub const MAX_EXPORTED: usize = 10;
+/// Duración mínima y máxima exportable de un sticker animado (ms).
+pub const MIN_ANIM_MS: u32 = 500;
+pub const MAX_ANIM_MS: u32 = 6000;
 
 /// Capas editables de un sticker. La foto original vive en un archivo aparte y no se modifica.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
@@ -24,6 +27,13 @@ pub struct Sticker {
     /// Grosor del borde exterior en píxeles (0 = desactivado por defecto).
     pub border_width: u8,
     pub border_color: u32,
+    /// Sticker en movimiento (guardado como WebP animado en `photos/<id>.webp`).
+    pub animated: bool,
+    /// Duración total del clip importado en milisegundos.
+    pub duration_ms: u32,
+    /// Inicio y fin del recorte temporal elegido por el usuario (ms).
+    pub trim_start_ms: u32,
+    pub trim_end_ms: u32,
 }
 
 impl Default for Sticker {
@@ -37,7 +47,31 @@ impl Default for Sticker {
             text_color: 0xffff_ffff,
             border_width: 0,
             border_color: 0xffff_ffff,
+            animated: false,
+            duration_ms: 0,
+            trim_start_ms: 0,
+            trim_end_ms: 0,
         }
+    }
+}
+
+impl Sticker {
+    /// Ventana temporal válida `[start, end]` respetando `[MIN_ANIM_MS, MAX_ANIM_MS]`.
+    pub fn trim_range(&self) -> (u32, u32) {
+        if !self.animated || self.duration_ms == 0 {
+            return (0, 0);
+        }
+        let dur = self.duration_ms;
+        let max_len = MAX_ANIM_MS.min(dur);
+        let min_len = MIN_ANIM_MS.min(dur);
+        let start = self.trim_start_ms.min(dur.saturating_sub(min_len));
+        let raw_end = if self.trim_end_ms > start {
+            self.trim_end_ms
+        } else {
+            start + max_len
+        };
+        let end = raw_end.clamp(start + min_len, (start + max_len).min(dur));
+        (start, end)
     }
 }
 
@@ -59,6 +93,10 @@ pub struct Pack {
 }
 
 impl Pack {
+    pub fn is_animated(&self) -> bool {
+        self.stickers.iter().any(|s| s.animated)
+    }
+
     pub fn status(&self) -> &'static str {
         match (self.added, self.dirty) {
             (true, false) => "Añadido a WhatsApp",
@@ -113,10 +151,15 @@ impl Library {
         for d in ["photos", "thumbs", "export", "import"] {
             let _ = fs::create_dir_all(root.join(d));
         }
-        // Limpia archivos temporales huérfanos de importaciones interrumpidas.
+        // Limpia archivos y carpetas temporales huérfanos de importaciones interrumpidas.
         if let Ok(rd) = fs::read_dir(root.join("import")) {
             for e in rd.flatten() {
-                let _ = fs::remove_file(e.path());
+                let p = e.path();
+                if p.is_dir() {
+                    let _ = fs::remove_dir_all(p);
+                } else {
+                    let _ = fs::remove_file(p);
+                }
             }
         }
         let file = root.join("library.json");
@@ -167,12 +210,17 @@ impl Library {
         self.root.join("photos").join(format!("{id}.png"))
     }
 
+    pub fn anim(&self, id: &str) -> PathBuf {
+        self.root.join("photos").join(format!("{id}.webp"))
+    }
+
     pub fn thumb(&self, id: &str) -> PathBuf {
         self.root.join("thumbs").join(format!("{id}.png"))
     }
 
     pub fn remove_sticker_files(&self, id: &str) {
         let _ = fs::remove_file(self.photo(id));
+        let _ = fs::remove_file(self.anim(id));
         let _ = fs::remove_file(self.thumb(id));
     }
 }

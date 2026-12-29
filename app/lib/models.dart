@@ -3,6 +3,8 @@ import 'dart:math' as math;
 const int minStickers = 3;
 const int maxStickers = 30;
 const int nameMax = 128;
+const int minAnimMs = 500;
+const int maxAnimMs = 6000;
 
 const List<int> stickerColors = [
   0xFFFFFFFF,
@@ -167,6 +169,10 @@ class StickerData {
   final int textColor;
   final int borderWidth;
   final int borderColor;
+  final bool animated;
+  final int durationMs;
+  final int trimStartMs;
+  final int trimEndMs;
 
   const StickerData({
     required this.id,
@@ -177,6 +183,10 @@ class StickerData {
     this.textColor = 0xFFFFFFFF,
     this.borderWidth = 0,
     this.borderColor = 0xFFFFFFFF,
+    this.animated = false,
+    this.durationMs = 0,
+    this.trimStartMs = 0,
+    this.trimEndMs = 0,
   });
 
   factory StickerData.fromJson(Map<String, dynamic> j) => StickerData(
@@ -190,6 +200,10 @@ class StickerData {
         textColor: (j['text_color'] as num?)?.toInt() ?? 0xFFFFFFFF,
         borderWidth: (j['border_width'] as num?)?.toInt() ?? 0,
         borderColor: (j['border_color'] as num?)?.toInt() ?? 0xFFFFFFFF,
+        animated: j['animated'] as bool? ?? false,
+        durationMs: (j['duration_ms'] as num?)?.toInt() ?? 0,
+        trimStartMs: (j['trim_start_ms'] as num?)?.toInt() ?? 0,
+        trimEndMs: (j['trim_end_ms'] as num?)?.toInt() ?? 0,
       );
 
   Map<String, dynamic> toJson() => {
@@ -201,7 +215,24 @@ class StickerData {
         'text_color': textColor,
         'border_width': borderWidth,
         'border_color': borderColor,
+        'animated': animated,
+        'duration_ms': durationMs,
+        'trim_start_ms': trimStartMs,
+        'trim_end_ms': trimEndMs,
       };
+
+  (int, int) trimRange() {
+    if (!animated || durationMs <= 0) return (0, 0);
+    final maxLen = math.min(maxAnimMs, durationMs);
+    final minLen = math.min(minAnimMs, durationMs);
+    final start =
+        trimStartMs.clamp(0, math.max(0, durationMs - minLen)).toInt();
+    final rawEnd = trimEndMs > start ? trimEndMs : start + maxLen;
+    final end = rawEnd
+        .clamp(start + minLen, math.min(durationMs, start + maxLen))
+        .toInt();
+    return (start, end);
+  }
 
   StickerData copyWith({
     CropData? crop,
@@ -211,6 +242,10 @@ class StickerData {
     int? textColor,
     int? borderWidth,
     int? borderColor,
+    bool? animated,
+    int? durationMs,
+    int? trimStartMs,
+    int? trimEndMs,
   }) =>
       StickerData(
         id: id,
@@ -221,6 +256,10 @@ class StickerData {
         textColor: textColor ?? this.textColor,
         borderWidth: borderWidth ?? this.borderWidth,
         borderColor: borderColor ?? this.borderColor,
+        animated: animated ?? this.animated,
+        durationMs: durationMs ?? this.durationMs,
+        trimStartMs: trimStartMs ?? this.trimStartMs,
+        trimEndMs: trimEndMs ?? this.trimEndMs,
       );
 }
 
@@ -257,6 +296,8 @@ class PackData {
         added: j['added'] as bool? ?? false,
         dirty: j['dirty'] as bool? ?? false,
       );
+
+  bool get isAnimated => stickers.any((s) => s.animated);
 
   String get displayName =>
       name.trim().isEmpty ? 'Borrador sin nombre' : name.trim();

@@ -69,7 +69,8 @@ class StickerProvider : ContentProvider() {
             c.addRow(
                 arrayOf<Any>(
                     p.optString("identifier"), p.optString("name"), p.optString("publisher"), p.optString("tray"),
-                    "", "", "", "", "", "", p.optString("version", "1"), 0, 0,
+                    "", "", "", "", "", "", p.optString("version", "1"), 0,
+                    if (p.optBoolean("animated", false)) 1 else 0,
                 ),
             )
         }
