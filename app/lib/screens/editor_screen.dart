@@ -1,0 +1,756 @@
+import 'dart:io';
+import 'dart:math' as math;
+import 'dart:ui' as ui;
+
+import 'package:flutter/material.dart';
+
+import '../bridge.dart';
+import '../models.dart';
+import '../theme.dart';
+
+enum _UndoControl { crop, ratio, text, textSize, textY, textColor, borderW, borderC }
+
+class EditorScreen extends StatefulWidget {
+  final String packId;
+  final int stickerIndex;
+  final StickerData sticker;
+
+  const EditorScreen({
+    super.key,
+    required this.packId,
+    required this.stickerIndex,
+    required this.sticker,
+  });
+
+  @override
+  State<EditorScreen> createState() => _EditorScreenState();
+}
+
+class _EditorScreenState extends State<EditorScreen> {
+  static const int _undoLimit = 20;
+
+  ui.Image? _photo;
+  late StickerData _st;
+  late TextEditingController _textCtrl;
+  final List<StickerData> _undo = [];
+  _UndoControl? _lastControl;
+  bool _dirty = false;
+  bool _saving = false;
+  int _tab = 0; // 0 Recorte, 1 Texto, 2 Previa
+  int _ratioIndex = 0;
+  bool _darkBg = false;
+
+  CropHandle? _dragHandle;
+  Offset? _dragStartPhoto;
+  CropData? _dragStartCrop;
+
+  @override
+  void initState() {
+    super.initState();
+    _st = widget.sticker;
+    _textCtrl = TextEditingController(text: _st.text);
+    _loadPhoto();
+  }
+
+  @override
+  void dispose() {
+    _textCtrl.dispose();
+    _photo?.dispose();
+    super.dispose();
+  }
+
+  Future<void> _loadPhoto() async {
+    try {
+      final bytes = await File(RustBridge.photoPath(_st.id)).readAsBytes();
+      final codec = await ui.instantiateImageCodec(bytes);
+      final frame = await codec.getNextFrame();
+      final img = frame.image;
+      if (!mounted) {
+        img.dispose();
+        return;
+      }
+      setState(() {
+        _photo = img;
+        _st = _st.copyWith(
+          crop: _st.crop.orFull(img.width.toDouble(), img.height.toDouble()),
+        );
+      });
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('No se pudo abrir la foto: $e')),
+        );
+        Navigator.of(context).pop();
+      }
+    }
+  }
+
+  void _pushUndo(_UndoControl control, {bool alwaysNew = false}) {
+    if (alwaysNew || _lastControl != control) {
+      _undo.add(_st);
+      if (_undo.length > _undoLimit) _undo.removeAt(0);
+      _lastControl = control;
+    }
+    _dirty = true;
+  }
+
+  void _doUndo() {
+    if (_undo.isEmpty) return;
+    setState(() {
+      _st = _undo.removeLast();
+      _lastControl = null;
+      _textCtrl.value = TextEditingValue(
+        text: _st.text,
+        selection: TextSelection.collapsed(offset: _st.text.length),
+      );
+      if (_undo.isEmpty) _dirty = false;
+    });
+  }
+
+  Future<void> _save() async {
+    if (_saving) return;
+    setState(() => _saving = true);
+    try {
+      final updatedPack =
+          await RustBridge.saveSticker(widget.packId, widget.stickerIndex, _st);
+      if (mounted) Navigator.of(context).pop(updatedPack);
+    } catch (e) {
+      if (mounted) {
+        setState(() => _saving = false);
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('No se pudo guardar el sticker: $e')),
+        );
+      }
+    }
+  }
+
+  Future<bool> _confirmExit() async {
+    if (!_dirty) return true;
+    final choice = await showDialog<String>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('Cambios sin guardar'),
+        content: const Text('Tienes cambios sin guardar en este sticker.'),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(ctx).pop('continue'),
+            child: const Text('Seguir editando'),
+          ),
+          TextButton(
+            onPressed: () => Navigator.of(ctx).pop('discard'),
+            child: const Text('Descartar'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.of(ctx).pop('save'),
+            child: const Text('Guardar'),
+          ),
+        ],
+      ),
+    );
+    if (choice == 'save') {
+      await _save();
+      return false;
+    }
+    return choice == 'discard';
+  }
+
+  (double, double, double) _fitPhoto(double canvasSide) {
+    final img = _photo!;
+    final pw = img.width.toDouble();
+    final ph = img.height.toDouble();
+    final s = canvasSide / math.max(pw, ph);
+    return (s, (canvasSide - pw * s) / 2, (canvasSide - ph * s) / 2);
+  }
+
+  void _onPanStart(DragStartDetails d, double canvasSide) {
+    if (_tab != 0 || _photo == null) return;
+    final (s, ox, oy) = _fitPhoto(canvasSide);
+    final px = (d.localPosition.dx - ox) / s;
+    final py = (d.localPosition.dy - oy) / s;
+    final handle = _st.crop.hit(px, py, (canvasSide * 0.1) / s);
+    if (handle != null) {
+      _pushUndo(_UndoControl.crop, alwaysNew: true);
+      _dragHandle = handle;
+      _dragStartPhoto = Offset(px, py);
+      _dragStartCrop = _st.crop;
+    }
+  }
+
+  void _onPanUpdate(DragUpdateDetails d, double canvasSide) {
+    if (_dragHandle == null || _photo == null) return;
+    final (s, ox, oy) = _fitPhoto(canvasSide);
+    final px = (d.localPosition.dx - ox) / s;
+    final py = (d.localPosition.dy - oy) / s;
+    final delta = Offset(px - _dragStartPhoto!.dx, py - _dragStartPhoto!.dy);
+    setState(() {
+      _st = _st.copyWith(
+        crop: _dragStartCrop!.drag(
+          _dragHandle!,
+          delta.dx,
+          delta.dy,
+          cropRatios[_ratioIndex].$2,
+          _photo!.width.toDouble(),
+          _photo!.height.toDouble(),
+        ),
+      );
+    });
+  }
+
+  void _onPanEnd(DragEndDetails _) {
+    _dragHandle = null;
+    _dragStartPhoto = null;
+    _dragStartCrop = null;
+  }
+
+  Widget _colorRow(int current, ValueChanged<int> onPick) {
+    final scheme = Theme.of(context).colorScheme;
+    return Wrap(
+      spacing: 10,
+      runSpacing: 8,
+      children: [
+        for (int i = 0; i < stickerColors.length; i++)
+          Builder(
+            builder: (context) {
+              final hex = stickerColors[i];
+              final selected = hex == current;
+              final c = Color(hex);
+              final isLight = (c.r + c.g + c.b) > 1.5;
+              return Semantics(
+                button: true,
+                selected: selected,
+                label: '${stickerColorNames[i]}${selected ? ', elegido' : ''}',
+                child: InkWell(
+                  customBorder: const CircleBorder(),
+                  onTap: () => onPick(hex),
+                  child: Container(
+                    width: 48,
+                    height: 48,
+                    alignment: Alignment.center,
+                    decoration: BoxDecoration(
+                      shape: BoxShape.circle,
+                      color: c,
+                      border: Border.all(
+                        color: selected ? scheme.primary : scheme.outline,
+                        width: selected ? 3.5 : 1.5,
+                      ),
+                    ),
+                    child: selected
+                        ? Icon(
+                            Icons.check,
+                            size: 22,
+                            color: isLight ? Colors.black : Colors.white,
+                          )
+                        : null,
+                  ),
+                ),
+              );
+            },
+          ),
+      ],
+    );
+  }
+
+  Widget _buildCanvas(double canvasSide) {
+    return Center(
+      child: Semantics(
+        label: 'Lienzo del sticker',
+        image: true,
+        child: GestureDetector(
+          onPanStart: (d) => _onPanStart(d, canvasSide),
+          onPanUpdate: (d) => _onPanUpdate(d, canvasSide),
+          onPanEnd: _onPanEnd,
+          child: ClipRRect(
+            borderRadius: BorderRadius.circular(8),
+            child: SizedBox(
+              width: canvasSide,
+              height: canvasSide,
+              child: CustomPaint(
+                painter: _tab == 0
+                    ? _CropPainter(_photo!, _st.crop)
+                    : _StickerPreviewPainter(
+                        photo: _photo!,
+                        st: _st,
+                        bg: _tab == 2
+                            ? (_darkBg ? _PreviewBg.dark : _PreviewBg.light)
+                            : _PreviewBg.checker,
+                      ),
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _buildTabs() {
+    return Padding(
+      padding: const EdgeInsets.symmetric(horizontal: 12),
+      child: SegmentedButton<int>(
+        segments: const [
+          ButtonSegment(value: 0, label: Text('Recorte')),
+          ButtonSegment(value: 1, label: Text('Texto')),
+          ButtonSegment(value: 2, label: Text('Previa')),
+        ],
+        selected: {_tab},
+        onSelectionChanged: (s) => setState(() => _tab = s.first),
+      ),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final keyboardOpen = MediaQuery.viewInsetsOf(context).bottom > 0;
+    return PopScope(
+      canPop: false,
+      onPopInvokedWithResult: (didPop, _) async {
+        if (didPop) return;
+        if (await _confirmExit() && mounted) {
+          Navigator.of(context).pop();
+        }
+      },
+      child: Scaffold(
+        appBar: AppBar(
+          flexibleSpace: gradientAppBarBg(),
+          leading: IconButton(
+            tooltip: 'Cerrar',
+            icon: const Icon(Icons.close),
+            onPressed: () async {
+              if (await _confirmExit() && mounted) {
+                Navigator.of(context).pop();
+              }
+            },
+          ),
+          title: const Text('Editor'),
+          actions: [
+            IconButton(
+              tooltip: 'Deshacer',
+              icon: const Icon(Icons.undo),
+              onPressed: _undo.isEmpty || _saving ? null : _doUndo,
+            ),
+            Padding(
+              padding: const EdgeInsets.only(right: 8),
+              child: GradientButton(
+                padding:
+                    const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
+                onPressed: _photo == null || _saving ? null : _save,
+                child: Text(_saving ? 'Guardando…' : 'Guardar'),
+              ),
+            ),
+          ],
+        ),
+        body: _photo == null
+            ? const Center(child: CircularProgressIndicator())
+            : LayoutBuilder(
+                builder: (context, constraints) {
+                  final compact = constraints.maxHeight < 360 || keyboardOpen;
+                  final targetH =
+                      constraints.maxHeight * (compact ? 0.34 : 0.42);
+                  final canvasSide = math.min(
+                    constraints.maxWidth - 24,
+                    targetH.clamp(120.0, 360.0),
+                  );
+
+                  if (constraints.maxHeight < 360) {
+                    return SingleChildScrollView(
+                      padding: const EdgeInsets.fromLTRB(0, 8, 0, 24),
+                      child: Column(
+                        children: [
+                          _buildCanvas(canvasSide),
+                          const SizedBox(height: 8),
+                          _buildTabs(),
+                          const SizedBox(height: 8),
+                          Padding(
+                            padding: const EdgeInsets.symmetric(horizontal: 16),
+                            child: _buildTabControls(),
+                          ),
+                        ],
+                      ),
+                    );
+                  }
+
+                  return Column(
+                    children: [
+                      const SizedBox(height: 8),
+                      _buildCanvas(canvasSide),
+                      const SizedBox(height: 8),
+                      _buildTabs(),
+                      const SizedBox(height: 8),
+                      Expanded(
+                        child: SingleChildScrollView(
+                          padding: const EdgeInsets.fromLTRB(16, 4, 16, 24),
+                          child: _buildTabControls(),
+                        ),
+                      ),
+                    ],
+                  );
+                },
+              ),
+      ),
+    );
+  }
+
+  Widget _buildTabControls() {
+    if (_tab == 0) {
+      return Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          const Text(
+            'Arrastra el marco para moverlo o una esquina para cambiar su tamaño.',
+          ),
+          const SizedBox(height: 10),
+          Wrap(
+            spacing: 8,
+            runSpacing: 8,
+            children: [
+              for (int i = 0; i < cropRatios.length; i++)
+                ChoiceChip(
+                  label: Text(cropRatios[i].$1),
+                  selected: _ratioIndex == i,
+                  onSelected: (_) {
+                    _pushUndo(_UndoControl.ratio, alwaysNew: true);
+                    setState(() {
+                      _ratioIndex = i;
+                      _st = _st.copyWith(
+                        crop: _st.crop.withRatio(
+                          cropRatios[i].$2,
+                          _photo!.width.toDouble(),
+                          _photo!.height.toDouble(),
+                        ),
+                      );
+                    });
+                  },
+                ),
+              ActionChip(
+                label: const Text('Restablecer'),
+                onPressed: () {
+                  _pushUndo(_UndoControl.ratio, alwaysNew: true);
+                  setState(() {
+                    _ratioIndex = 0;
+                    _st = _st.copyWith(
+                      crop: CropData.full(
+                        _photo!.width.toDouble(),
+                        _photo!.height.toDouble(),
+                      ),
+                    );
+                  });
+                },
+              ),
+            ],
+          ),
+        ],
+      );
+    }
+
+    if (_tab == 1) {
+      final posPct = (_st.textY * 100).round();
+      return Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          TextField(
+            controller: _textCtrl,
+            maxLines: 3,
+            minLines: 1,
+            decoration: const InputDecoration(
+              labelText: 'Texto del sticker',
+              hintText: 'Escribe un texto (admite varias líneas)',
+              border: OutlineInputBorder(),
+            ),
+            onChanged: (v) {
+              _pushUndo(_UndoControl.text);
+              setState(() => _st = _st.copyWith(text: v));
+            },
+          ),
+          const SizedBox(height: 12),
+          Text('Tamaño del texto (${_st.textSize.round()})'),
+          Slider(
+            min: 20,
+            max: 140,
+            divisions: 24,
+            label: '${_st.textSize.round()}',
+            semanticFormatterCallback: (v) => 'Tamaño ${v.round()}',
+            value: _st.textSize.clamp(20, 140),
+            onChanged: (v) {
+              _pushUndo(_UndoControl.textSize);
+              setState(() => _st = _st.copyWith(textSize: v));
+            },
+          ),
+          Text('Posición vertical ($posPct%)'),
+          Slider(
+            min: 0.05,
+            max: 0.95,
+            divisions: 18,
+            label: '$posPct%',
+            semanticFormatterCallback: (v) => 'Posición ${(v * 100).round()}%',
+            value: _st.textY.clamp(0.05, 0.95),
+            onChanged: (v) {
+              _pushUndo(_UndoControl.textY);
+              setState(() => _st = _st.copyWith(textY: v));
+            },
+          ),
+          const Text('Color del texto'),
+          const SizedBox(height: 6),
+          _colorRow(_st.textColor, (c) {
+            _pushUndo(_UndoControl.textColor, alwaysNew: true);
+            setState(() => _st = _st.copyWith(textColor: c));
+          }),
+          const Divider(height: 28),
+          Text(
+            _st.borderWidth == 0
+                ? 'Borde exterior: desactivado'
+                : 'Borde exterior: ${_st.borderWidth} px',
+          ),
+          Slider(
+            min: 0,
+            max: 24,
+            divisions: 24,
+            label: _st.borderWidth == 0 ? 'Sin borde' : '${_st.borderWidth} px',
+            semanticFormatterCallback: (v) =>
+                v.round() == 0 ? 'Sin borde' : 'Borde ${v.round()} píxeles',
+            value: _st.borderWidth.toDouble().clamp(0, 24),
+            onChanged: (v) {
+              _pushUndo(_UndoControl.borderW);
+              setState(() => _st = _st.copyWith(borderWidth: v.round()));
+            },
+          ),
+          if (_st.borderWidth > 0) ...[
+            const Text('Color del borde'),
+            const SizedBox(height: 6),
+            _colorRow(_st.borderColor, (c) {
+              _pushUndo(_UndoControl.borderC, alwaysNew: true);
+              setState(() => _st = _st.copyWith(borderColor: c));
+            }),
+          ],
+        ],
+      );
+    }
+
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        SegmentedButton<bool>(
+          segments: const [
+            ButtonSegment(value: false, label: Text('Fondo claro')),
+            ButtonSegment(value: true, label: Text('Fondo oscuro')),
+          ],
+          selected: {_darkBg},
+          onSelectionChanged: (s) => setState(() => _darkBg = s.first),
+        ),
+        const SizedBox(height: 12),
+        const Text('Así se verá en el chat:'),
+        const SizedBox(height: 8),
+        ClipRRect(
+          borderRadius: BorderRadius.circular(8),
+          child: SizedBox(
+            width: 110,
+            height: 110,
+            child: CustomPaint(
+              painter: _StickerPreviewPainter(
+                photo: _photo!,
+                st: _st,
+                bg: _darkBg ? _PreviewBg.dark : _PreviewBg.light,
+              ),
+            ),
+          ),
+        ),
+        const SizedBox(height: 8),
+        const Text(
+          'El fondo solo sirve para la vista previa; el sticker se exporta transparente.',
+        ),
+      ],
+    );
+  }
+}
+
+enum _PreviewBg { checker, light, dark }
+
+void _paintBackground(Canvas canvas, Size size, _PreviewBg bg) {
+  if (bg == _PreviewBg.light) {
+    canvas.drawRect(
+        Offset.zero & size, Paint()..color = const Color(0xFFF5F5F5));
+    return;
+  }
+  if (bg == _PreviewBg.dark) {
+    canvas.drawRect(
+        Offset.zero & size, Paint()..color = const Color(0xFF1E1E1E));
+    return;
+  }
+  final cell = size.width / 16;
+  final light = Paint()..color = Colors.white;
+  final grey = Paint()..color = const Color(0xFFDCDCDC);
+  for (int y = 0; y < 16; y++) {
+    for (int x = 0; x < 16; x++) {
+      canvas.drawRect(
+        Rect.fromLTWH(x * cell, y * cell, cell, cell),
+        (x + y) % 2 == 0 ? light : grey,
+      );
+    }
+  }
+}
+
+class _CropPainter extends CustomPainter {
+  final ui.Image photo;
+  final CropData crop;
+
+  _CropPainter(this.photo, this.crop);
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    _paintBackground(canvas, size, _PreviewBg.checker);
+    final pw = photo.width.toDouble();
+    final ph = photo.height.toDouble();
+    final s = size.width / math.max(pw, ph);
+    final ox = (size.width - pw * s) / 2;
+    final oy = (size.height - ph * s) / 2;
+
+    canvas.drawImageRect(
+      photo,
+      Rect.fromLTWH(0, 0, pw, ph),
+      Rect.fromLTWH(ox, oy, pw * s, ph * s),
+      Paint()..filterQuality = FilterQuality.medium,
+    );
+
+    final rect = Rect.fromLTWH(
+      ox + crop.x * s,
+      oy + crop.y * s,
+      crop.w * s,
+      crop.h * s,
+    );
+    final dim = Paint()..color = const Color(0x99000000);
+    final path = Path()
+      ..addRect(Offset.zero & size)
+      ..addRect(rect)
+      ..fillType = PathFillType.evenOdd;
+    canvas.drawPath(path, dim);
+
+    final border = Paint()
+      ..color = Colors.white
+      ..style = PaintingStyle.stroke
+      ..strokeWidth = 2;
+    canvas.drawRect(rect, border);
+
+    final corner = Paint()
+      ..color = Colors.white
+      ..strokeWidth = 5
+      ..strokeCap = StrokeCap.square;
+    const len = 18.0;
+    for (final (cx, cy, dx, dy) in [
+      (rect.left, rect.top, 1.0, 1.0),
+      (rect.right, rect.top, -1.0, 1.0),
+      (rect.left, rect.bottom, 1.0, -1.0),
+      (rect.right, rect.bottom, -1.0, -1.0),
+    ]) {
+      canvas.drawLine(Offset(cx, cy), Offset(cx + dx * len, cy), corner);
+      canvas.drawLine(Offset(cx, cy), Offset(cx, cy + dy * len), corner);
+    }
+  }
+
+  @override
+  bool shouldRepaint(_CropPainter old) => old.photo != photo || old.crop != crop;
+}
+
+class _StickerPreviewPainter extends CustomPainter {
+  final ui.Image photo;
+  final StickerData st;
+  final _PreviewBg bg;
+
+  _StickerPreviewPainter({
+    required this.photo,
+    required this.st,
+    required this.bg,
+  });
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    _paintBackground(canvas, size, bg);
+    final pw = photo.width.toDouble();
+    final ph = photo.height.toDouble();
+    final c = st.crop.orFull(pw, ph);
+    final src = Rect.fromLTWH(c.x, c.y, c.w, c.h);
+
+    final scale512 = size.width / 512.0;
+    final padPx = st.borderWidth.clamp(0, 24) * scale512;
+    final target = math.max(16.0, size.width - padPx * 2);
+    final fit = target / math.max(c.w, c.h);
+    final dw = c.w * fit;
+    final dh = c.h * fit;
+    final dst = Rect.fromLTWH(
+      (size.width - dw) / 2,
+      (size.height - dh) / 2,
+      dw,
+      dh,
+    );
+
+    if (st.borderWidth > 0) {
+      final dirs = st.borderWidth > 10 ? 16 : 8;
+      final bPaint = Paint()
+        ..colorFilter = ColorFilter.mode(Color(st.borderColor), BlendMode.srcIn)
+        ..filterQuality = FilterQuality.low;
+      for (int a = 0; a < dirs; a++) {
+        final rad = a * 2 * math.pi / dirs;
+        final off = Offset(math.cos(rad) * padPx, math.sin(rad) * padPx);
+        canvas.drawImageRect(photo, src, dst.shift(off), bPaint);
+      }
+    }
+
+    canvas.drawImageRect(
+      photo,
+      src,
+      dst,
+      Paint()..filterQuality = FilterQuality.medium,
+    );
+
+    if (st.text.trim().isNotEmpty) {
+      final fontSize = st.textSize.clamp(16.0, 140.0) * scale512;
+      final stroke = (st.textSize / 10.0).clamp(2.0, 16.0) * scale512 * 1.4;
+      final color = Color(st.textColor);
+      final light = (color.r + color.g + color.b) > 1.5;
+      final outlineColor = light ? Colors.black : Colors.white;
+      final maxW = math.max(16.0, size.width - 32 * scale512);
+
+      final outlinePainter = TextPainter(
+        text: TextSpan(
+          text: st.text,
+          style: TextStyle(
+            fontFamily: 'StickerFont',
+            fontWeight: FontWeight.w800,
+            fontSize: fontSize,
+            height: 1.15,
+            foreground: Paint()
+              ..style = PaintingStyle.stroke
+              ..strokeWidth = stroke
+              ..strokeJoin = StrokeJoin.round
+              ..color = outlineColor,
+          ),
+        ),
+        textDirection: TextDirection.ltr,
+        textAlign: TextAlign.center,
+      )..layout(maxWidth: maxW);
+
+      final fillPainter = TextPainter(
+        text: TextSpan(
+          text: st.text,
+          style: TextStyle(
+            fontFamily: 'StickerFont',
+            fontWeight: FontWeight.w800,
+            fontSize: fontSize,
+            height: 1.15,
+            color: color,
+          ),
+        ),
+        textDirection: TextDirection.ltr,
+        textAlign: TextAlign.center,
+      )..layout(maxWidth: maxW);
+
+      final x = (size.width - fillPainter.width) / 2;
+      final y = (st.textY * size.height - fillPainter.height / 2)
+          .clamp(0.0, math.max(0.0, size.height - fillPainter.height))
+          .toDouble();
+      outlinePainter.paint(canvas, Offset(x, y));
+      fillPainter.paint(canvas, Offset(x, y));
+    }
+  }
+
+  @override
+  bool shouldRepaint(_StickerPreviewPainter old) =>
+      old.photo != photo || old.st != st || old.bg != bg;
+}

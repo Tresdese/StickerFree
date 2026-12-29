@@ -1,8 +1,6 @@
 /rust/target/
 /rust/data/
-/android/.gradle/
-/android/build/
-/android/app/build/
-/android/app/src/main/jniLibs/
-/android/local.properties
+/app/data/
+/app/android/app/src/main/jniLibs/
+/app/android/local.properties
 *.apk

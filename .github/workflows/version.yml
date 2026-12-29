@@ -1,0 +1,123 @@
+# GitFlow: un PR de release/* o hotfix/* hacia main (o ejecución manual) compila el APK;
+# la etiqueta vX.Y.Z puesta en main, además, lo publica en Releases.
+name: Versión
+on:
+  pull_request:
+    branches: [main]
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  numero:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+      - name: Leer y validar versión de pubspec.yaml
+        id: version
+        env:
+          EVENT: ${{ github.event_name }}
+          REF: ${{ github.head_ref || github.ref_name }}
+        run: |
+          app=$(sed -n 's/^version: *\([^+ ]*\).*/\1/p' app/pubspec.yaml)
+          if [ "$EVENT" != "workflow_dispatch" ]; then
+            pedida=${REF##*/}
+            pedida=${pedida#v}
+            if [ "$pedida" != "$app" ]; then
+              echo "::error::$REF no coincide con la versión $app de app/pubspec.yaml"
+              exit 1
+            fi
+          fi
+          echo "version=$app" >> "$GITHUB_OUTPUT"
+      - name: La etiqueta está en main
+        if: github.ref_type == 'tag'
+        run: |
+          if ! git merge-base --is-ancestor "$GITHUB_SHA" origin/main; then
+            echo "::error::La etiqueta debe ponerse en main, después de fusionar la versión"
+            exit 1
+          fi
+
+  # En los PR ya las ejecuta pruebas.yml.
+  pruebas:
+    if: github.ref_type == 'tag' || github.event_name == 'workflow_dispatch'
+    needs: numero
+    uses: ./.github/workflows/pruebas.yml
+
+  android:
+    needs: numero
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    env:
+      VERSION: ${{ needs.numero.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: 21
+      - uses: subosito/flutter-action@65e5822761c45b7f5db6a348c78e39e77e3ff2dc # v2.24.0
+        with:
+          flutter-version: 3.50.1
+          cache: true
+      - name: Rust y cargo-ndk
+        run: |
+          rustup toolchain install stable --profile minimal --target aarch64-linux-android
+          rustup default stable
+          cargo install cargo-ndk --locked
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: rust -> target
+      - name: Clave de firma
+        if: github.ref_type == 'tag'
+        env:
+          CLAVE: ${{ secrets.ANDROID_KEYSTORE_B64 }}
+        run: |
+          if [ -z "$CLAVE" ]; then
+            echo "::error::Falta el secreto ANDROID_KEYSTORE_B64"
+            exit 1
+          fi
+          mkdir -p ~/.android
+          printf '%s' "$CLAVE" | base64 -d > ~/.android/debug.keystore
+      - name: Compilar núcleo Rust (arm64-v8a)
+        working-directory: rust
+        run: |
+          export ANDROID_NDK_HOME="${ANDROID_NDK_LATEST_HOME:-$ANDROID_NDK_HOME}"
+          cargo ndk -t arm64-v8a -P 28 -o ../app/android/app/src/main/jniLibs build --release
+      - name: Compilar APK Flutter
+        working-directory: app
+        run: |
+          flutter pub get
+          flutter build apk --release --target-platform android-arm64
+          cp build/app/outputs/flutter-apk/app-release.apk "../stickerfree-$VERSION-android-arm64.apk"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: android
+          path: "stickerfree-*-android-arm64.apk"
+          if-no-files-found: error
+
+  publicar:
+    if: github.ref_type == 'tag'
+    needs: [pruebas, android]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: android
+          path: binarios
+      - name: Publicar en Releases
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" binarios/* --repo "$GITHUB_REPOSITORY" \
+            --title "StickerFree $GITHUB_REF_NAME" --generate-notes --verify-tag

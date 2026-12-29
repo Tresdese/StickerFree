@@ -2,75 +2,48 @@
 
 Crea stickers para WhatsApp a partir de tus fotos, sin anuncios, sin cuenta y sin subir nada a un servidor.
 
-> **Estado: prototipo técnico (v0.1).** Sirve para comprobar si una app Android hecha en Rust puede
-> editar stickers y añadirlos a WhatsApp. Todavía no se ha probado en un teléfono real.
+> **Estado: v0.2 (interfaz en Flutter + núcleo en Rust).** Pensada para uso real en Android y preparada para escalar a iOS, stickers animados y recorte automático local.
 
 ## Qué hace
 
-- **Mis paquetes:** crear, abrir y eliminar paquetes. Los borradores se guardan en el teléfono.
-- **Detalle del paquete:** nombre y autor libres (hasta 128 caracteres cada uno; un paquete nuevo propone el autor del anterior), añadir fotos con el selector de Android,
-  elegir el icono y reordenar con «Mover arriba / abajo». También muestra el requisito pendiente
-  («Agrega 2 stickers más…»).
+- **Mis paquetes:** crear, abrir y eliminar paquetes. Los borradores se guardan localmente con escritura atómica y respaldo automático si el archivo se daña.
+- **Detalle del paquete:** nombre y autor libres (hasta 128 caracteres cada uno; un paquete nuevo propone el autor del anterior), añadir fotos con el selector del sistema (conservando transparencia de PNG), elegir icono y reordenar con «Mover arriba / abajo».
 - **Editor:**
-  - recorte rectangular, libre o con proporción fija (1:1, 4:3, 3:4, 3:2, 16:9, 9:16): se arrastra el marco
-    o una de sus esquinas, y la foto original no se modifica;
-  - una línea de texto opcional con tamaño, posición vertical y color;
-  - deshacer;
+  - recorte rectangular libre o con proporción fija (1:1, 4:3, 3:4, 3:2, 16:9, 9:16), interactivo en vivo;
+  - texto multilínea con ajuste automático, tamaño, posición vertical y color;
+  - borde exterior opcional alrededor de la silueta alfa (desactivado por defecto en 0 px);
+  - deshacer separado por control;
   - vista previa sobre fondo claro u oscuro.
-  - No añade bordes. Como WhatsApp exige stickers cuadrados, un recorte que no sea 1:1 se centra y lo que sobra queda transparente.
 - **Añadir a WhatsApp:**
-  - valida y genera WebP de 512 × 512 px (≤ 100 KB) y un icono PNG de 96 × 96 px (≤ 50 KB);
+  - valida y genera WebP de 512 × 512 px (≤ 100 KB) y un icono PNG de 96 × 96 px (≤ 50 KB) de forma atómica;
   - más de 30 stickers se dividen en paquetes válidos (31 → 28 + 3);
-  - solo dice «Añadido» si WhatsApp lo confirma.
-- **Ajustes:** «Apoyar el proyecto». Es voluntario y no cambia nada. El medio de donación está por definir.
+  - solo marca «Añadido» si WhatsApp lo confirma y libera el cupo de exportación si cancelas un paquete nuevo.
+- **Ajustes:** «Apoyar el proyecto» (voluntario, sin afectar funciones).
 
 ## Estructura
 
 | Carpeta | Contenido |
 |---|---|
-| `rust/` | Toda la app: interfaz (Slint), editor, guardado local y exportación |
-| `rust/src/model.rs` | Biblioteca, validación y división en paquetes |
-| `rust/src/render.rs` | Máscara, borde, texto, WebP y exportación |
-| `rust/src/android.rs` | Enlace JNI con la actividad |
-| `android/` | Proyecto Gradle con el mínimo en Kotlin que Android exige: el `ContentProvider` que lee WhatsApp y el selector de fotos |
+| `rust/` | Núcleo puro en Rust (`model.rs`, `crop.rs`, `render.rs`, C-FFI): biblioteca, validación, división, composición, borde alfa y exportación WebP |
+| `app/` | Interfaz en Flutter (Material 3, `CustomPainter` en GPU y puente `dart:ffi` en `Isolate`) |
+| `app/android/` | Pegamento mínimo en Kotlin: `StickerProvider` (`ContentProvider` para WhatsApp) y `MainActivity` (`MethodChannel` para selector de fotos e intento de WhatsApp) |
 
-## Compilar
+## Compilar y probar
 
-Requisitos: Rust con el target `aarch64-linux-android`, [cargo-ndk](https://github.com/bbqsrc/cargo-ndk),
-Android SDK (plataforma 35 y build-tools 35), **NDK 30** (la Skia precompilada de Slint necesita su libc++) y JDK 17–21.
+Requisitos: Rust con target `aarch64-linux-android`, [cargo-ndk](https://github.com/bbqsrc/cargo-ndk), Android SDK + NDK y Flutter.
 
 ```sh
-export ANDROID_HOME=$HOME/Android/Sdk
-export ANDROID_NDK_HOME=$ANDROID_HOME/ndk/30.0.16248370
-export JAVA_HOME=/ruta/al/jdk-21
-echo "sdk.dir=$ANDROID_HOME" > android/local.properties
 ./build.sh
-adb install android/app/build/outputs/apk/debug/app-debug.apk
+adb install app/build/app/outputs/flutter-apk/app-debug.apk
 ```
 
-Pruebas y versión de escritorio (sin WhatsApp):
+Pruebas:
 
 ```sh
-cd rust
-cargo test --lib
-STICKERFREE_PICK=/ruta/foto1.jpg:/ruta/foto2.png cargo run
+cd rust && cargo test --lib
+cd ../app && flutter analyze && flutter test
 ```
-
-## Pendiente
-
-- Probado en un Galaxy S21+ (Android 15): crea un paquete, importa 3 fotos y WhatsApp confirma que lo añadió. Falta comprobar que se envía un sticker en un chat.
-- Probar el pincel, el teclado en pantalla y la vista con texto grande en el teléfono.
-- Comprobar qué ocurre en WhatsApp al renombrar o cambiar un paquete ya añadido.
-- Fuera de esta versión:
-  - recorte automático del fondo;
-  - girar y voltear;
-  - varias tipografías y texto de varias líneas;
-  - elegir los emojis de cada sticker;
-  - zoom con dos dedos;
-  - iPhone;
-  - stickers animados.
 
 ## Licencias
 
 El código es MIT. La tipografía Noto Sans está bajo la SIL Open Font License 1.1 (`rust/assets/NotoSans-OFL.txt`).
-Slint se usa bajo su licencia Royalty-free 2.0.
