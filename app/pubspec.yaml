@@ -1,0 +1,23 @@
+name: stickerfree
+description: "Crea stickers para WhatsApp sin anuncios, sin cuenta y sin servidor."
+publish_to: 'none'
+version: 0.2.0+2
+
+environment:
+  sdk: ^3.14.0
+
+dependencies:
+  flutter:
+    sdk: flutter
+
+dev_dependencies:
+  flutter_test:
+    sdk: flutter
+
+flutter:
+  uses-material-design: true
+  fonts:
+    - family: StickerFont
+      fonts:
+        - asset: assets/NotoSans-ExtraBold.ttf
+          weight: 800

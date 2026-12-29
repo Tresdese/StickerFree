@@ -21,6 +21,9 @@ pub struct Sticker {
     pub text_size: f32,
     pub text_y: f32,
     pub text_color: u32,
+    /// Grosor del borde exterior en píxeles (0 = desactivado por defecto).
+    pub border_width: u8,
+    pub border_color: u32,
 }
 
 impl Default for Sticker {
@@ -32,6 +35,8 @@ impl Default for Sticker {
             text_size: 64.0,
             text_y: 0.85,
             text_color: 0xffff_ffff,
+            border_width: 0,
+            border_color: 0xffff_ffff,
         }
     }
 }
@@ -88,16 +93,35 @@ impl Pack {
 pub struct Library {
     pub root: PathBuf,
     pub packs: Vec<Pack>,
+    /// Evita sobrescribir `library.json` si al abrir hubo un error de lectura distinto a `NotFound`.
+    locked: bool,
 }
 
 impl Library {
-    /// Abre la biblioteca. Si el archivo está dañado se aparta (no se sobrescribe) y se avisa.
+    /// Solo rutas (sin leer ni modificar disco); útil para trabajo en segundo plano.
+    pub fn paths_only(root: PathBuf) -> Library {
+        Library {
+            root,
+            packs: Vec::new(),
+            locked: true,
+        }
+    }
+
+    /// Abre la biblioteca. Si el JSON está dañado se aparta (no se sobrescribe) y se avisa.
+    /// Si hay un error de lectura distinto a `NotFound`, bloquea el guardado para no borrar datos.
     pub fn open(root: &Path) -> (Library, Option<String>) {
         for d in ["photos", "thumbs", "export", "import"] {
             let _ = fs::create_dir_all(root.join(d));
         }
+        // Limpia archivos temporales huérfanos de importaciones interrumpidas.
+        if let Ok(rd) = fs::read_dir(root.join("import")) {
+            for e in rd.flatten() {
+                let _ = fs::remove_file(e.path());
+            }
+        }
         let file = root.join("library.json");
         let mut warning = None;
+        let mut locked = false;
         let packs = match fs::read(&file) {
             Ok(bytes) => serde_json::from_slice(&bytes).unwrap_or_else(|_| {
                 let bad = root.join(format!("library.json.bad-{}", new_id()));
@@ -108,13 +132,32 @@ impl Library {
                 ));
                 Vec::new()
             }),
-            Err(_) => Vec::new(),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Vec::new(),
+            Err(e) => {
+                locked = true;
+                warning = Some(format!(
+                    "No se pudo abrir la biblioteca ({e}). Guardado bloqueado para evitar pérdida de datos."
+                ));
+                Vec::new()
+            }
         };
-        (Library { root: root.to_path_buf(), packs }, warning)
+        (
+            Library {
+                root: root.to_path_buf(),
+                packs,
+                locked,
+            },
+            warning,
+        )
     }
 
     /// Guardado atómico: se escribe un temporal y se renombra.
     pub fn save(&self) -> io::Result<()> {
+        if self.locked {
+            return Err(io::Error::other(
+                "La biblioteca no pudo leerse al iniciar; no se sobrescribirá.",
+            ));
+        }
         let tmp = self.root.join("library.json.tmp");
         fs::write(&tmp, serde_json::to_vec_pretty(&self.packs)?)?;
         fs::rename(tmp, self.root.join("library.json"))
@@ -123,6 +166,7 @@ impl Library {
     pub fn photo(&self, id: &str) -> PathBuf {
         self.root.join("photos").join(format!("{id}.png"))
     }
+
     pub fn thumb(&self, id: &str) -> PathBuf {
         self.root.join("thumbs").join(format!("{id}.png"))
     }
@@ -172,6 +216,10 @@ pub fn part_name(name: &str, k: usize, total: usize) -> String {
 mod tests {
     use super::*;
 
+    fn temp_dir() -> PathBuf {
+        std::env::temp_dir().join(format!("stickerfree-model-{}", new_id()))
+    }
+
     #[test]
     fn split() {
         assert_eq!(split_sizes(3), vec![3]);
@@ -183,7 +231,10 @@ mod tests {
         for n in 3..200 {
             let v = split_sizes(n);
             assert_eq!(v.iter().sum::<usize>(), n);
-            assert!(v.iter().all(|s| (MIN_STICKERS..=MAX_STICKERS).contains(s)), "{n}: {v:?}");
+            assert!(
+                v.iter().all(|s| (MIN_STICKERS..=MAX_STICKERS).contains(s)),
+                "{n}: {v:?}"
+            );
         }
     }
 
@@ -214,5 +265,47 @@ mod tests {
         assert_eq!(part_name("Gatos", 0, 1), "Gatos");
         assert_eq!(part_name("Gatos", 1, 2), "Gatos (2/2)");
         assert_eq!(part_name(&"á".repeat(128), 0, 2).chars().count(), NAME_MAX);
+    }
+
+    #[test]
+    fn library_persistence_and_corrupt_backup() {
+        let root = temp_dir();
+        let (mut lib, warn) = Library::open(&root);
+        assert!(warn.is_none());
+        lib.packs.push(Pack {
+            id: "p1".into(),
+            name: "Mis gatos".into(),
+            author: "Yo".into(),
+            stickers: vec![Sticker {
+                id: "s1".into(),
+                text: "Hola".into(),
+                border_width: 8,
+                ..Sticker::default()
+            }],
+            ..Pack::default()
+        });
+        lib.save().unwrap();
+        // Archivo huérfano en import/ debe limpiarse al abrir.
+        fs::write(root.join("import/stale.png"), b"x").unwrap();
+
+        let (reopened, warn) = Library::open(&root);
+        assert!(warn.is_none());
+        assert_eq!(reopened.packs.len(), 1);
+        assert_eq!(reopened.packs[0].stickers[0].border_width, 8);
+        assert!(!root.join("import/stale.png").exists());
+
+        // JSON corrupto se aparta en library.json.bad-* y devuelve aviso.
+        fs::write(root.join("library.json"), b"{corrupt").unwrap();
+        let (recovered, warn) = Library::open(&root);
+        assert!(warn.is_some());
+        assert!(recovered.packs.is_empty());
+        let has_backup = fs::read_dir(&root).unwrap().flatten().any(|e| {
+            e.file_name()
+                .to_string_lossy()
+                .starts_with("library.json.bad-")
+        });
+        assert!(has_backup);
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

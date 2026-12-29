@@ -1,0 +1,21 @@
+# GitFlow: a main solo entran ramas release/* y hotfix/*.
+name: Origen del PR a main
+on:
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  origen:
+    runs-on: ubuntu-latest
+    steps:
+      - env:
+          # Por variable de entorno: el nombre de la rama no se interpreta como código.
+          HEAD_REF: ${{ github.head_ref }}
+        run: |
+          case "$HEAD_REF" in
+            release/*|hotfix/*) echo "Rama permitida: $HEAD_REF" ;;
+            *) echo "::error::A main solo entran ramas release/* o hotfix/*; este PR viene de $HEAD_REF"; exit 1 ;;
+          esac
