@@ -30,7 +30,8 @@ class _EditorScreenState extends State<EditorScreen> {
   static const int _undoLimit = 20;
 
   ui.Image? _photo;
-  late StickerData _st;
+  late final ValueNotifier<StickerData> _stNotifier;
+  late final ValueNotifier<double> _borderSlider;
   late TextEditingController _textCtrl;
   final List<StickerData> _undo = [];
   _UndoControl? _lastControl;
@@ -44,16 +45,21 @@ class _EditorScreenState extends State<EditorScreen> {
   Offset? _dragStartPhoto;
   CropData? _dragStartCrop;
 
+  StickerData get _st => _stNotifier.value;
+
   @override
   void initState() {
     super.initState();
-    _st = widget.sticker;
-    _textCtrl = TextEditingController(text: _st.text);
+    _stNotifier = ValueNotifier(widget.sticker);
+    _borderSlider = ValueNotifier(widget.sticker.borderWidth.toDouble());
+    _textCtrl = TextEditingController(text: widget.sticker.text);
     _loadPhoto();
   }
 
   @override
   void dispose() {
+    _stNotifier.dispose();
+    _borderSlider.dispose();
     _textCtrl.dispose();
     _photo?.dispose();
     super.dispose();
@@ -69,12 +75,10 @@ class _EditorScreenState extends State<EditorScreen> {
         img.dispose();
         return;
       }
-      setState(() {
-        _photo = img;
-        _st = _st.copyWith(
-          crop: _st.crop.orFull(img.width.toDouble(), img.height.toDouble()),
-        );
-      });
+      _stNotifier.value = _st.copyWith(
+        crop: _st.crop.orFull(img.width.toDouble(), img.height.toDouble()),
+      );
+      setState(() => _photo = img);
     } catch (e) {
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
@@ -86,25 +90,29 @@ class _EditorScreenState extends State<EditorScreen> {
   }
 
   void _pushUndo(_UndoControl control, {bool alwaysNew = false}) {
+    final wasEmpty = _undo.isEmpty;
     if (alwaysNew || _lastControl != control) {
       _undo.add(_st);
       if (_undo.length > _undoLimit) _undo.removeAt(0);
       _lastControl = control;
     }
     _dirty = true;
+    // Solo reconstruye el AppBar cuando el botón Deshacer pasa de deshabilitado a activo.
+    if (wasEmpty && mounted) setState(() {});
   }
 
   void _doUndo() {
     if (_undo.isEmpty) return;
-    setState(() {
-      _st = _undo.removeLast();
-      _lastControl = null;
-      _textCtrl.value = TextEditingValue(
-        text: _st.text,
-        selection: TextSelection.collapsed(offset: _st.text.length),
-      );
-      if (_undo.isEmpty) _dirty = false;
-    });
+    final prev = _undo.removeLast();
+    _lastControl = null;
+    _stNotifier.value = prev;
+    _borderSlider.value = prev.borderWidth.toDouble();
+    _textCtrl.value = TextEditingValue(
+      text: prev.text,
+      selection: TextSelection.collapsed(offset: prev.text.length),
+    );
+    if (_undo.isEmpty) _dirty = false;
+    setState(() {});
   }
 
   Future<void> _save() async {
@@ -182,18 +190,17 @@ class _EditorScreenState extends State<EditorScreen> {
     final px = (d.localPosition.dx - ox) / s;
     final py = (d.localPosition.dy - oy) / s;
     final delta = Offset(px - _dragStartPhoto!.dx, py - _dragStartPhoto!.dy);
-    setState(() {
-      _st = _st.copyWith(
-        crop: _dragStartCrop!.drag(
-          _dragHandle!,
-          delta.dx,
-          delta.dy,
-          cropRatios[_ratioIndex].$2,
-          _photo!.width.toDouble(),
-          _photo!.height.toDouble(),
-        ),
-      );
-    });
+    // Actualiza solo el pintor sin reconstruir el árbol de widgets.
+    _stNotifier.value = _st.copyWith(
+      crop: _dragStartCrop!.drag(
+        _dragHandle!,
+        delta.dx,
+        delta.dy,
+        cropRatios[_ratioIndex].$2,
+        _photo!.width.toDouble(),
+        _photo!.height.toDouble(),
+      ),
+    );
   }
 
   void _onPanEnd(DragEndDetails _) {
@@ -252,28 +259,30 @@ class _EditorScreenState extends State<EditorScreen> {
 
   Widget _buildCanvas(double canvasSide) {
     return Center(
-      child: Semantics(
-        label: 'Lienzo del sticker',
-        image: true,
-        child: GestureDetector(
-          onPanStart: (d) => _onPanStart(d, canvasSide),
-          onPanUpdate: (d) => _onPanUpdate(d, canvasSide),
-          onPanEnd: _onPanEnd,
-          child: ClipRRect(
-            borderRadius: BorderRadius.circular(8),
-            child: SizedBox(
-              width: canvasSide,
-              height: canvasSide,
-              child: CustomPaint(
-                painter: _tab == 0
-                    ? _CropPainter(_photo!, _st.crop)
-                    : _StickerPreviewPainter(
-                        photo: _photo!,
-                        st: _st,
-                        bg: _tab == 2
-                            ? (_darkBg ? _PreviewBg.dark : _PreviewBg.light)
-                            : _PreviewBg.checker,
-                      ),
+      child: RepaintBoundary(
+        child: Semantics(
+          label: 'Lienzo del sticker',
+          image: true,
+          child: GestureDetector(
+            onPanStart: (d) => _onPanStart(d, canvasSide),
+            onPanUpdate: (d) => _onPanUpdate(d, canvasSide),
+            onPanEnd: _onPanEnd,
+            child: ClipRRect(
+              borderRadius: BorderRadius.circular(8),
+              child: SizedBox(
+                width: canvasSide,
+                height: canvasSide,
+                child: CustomPaint(
+                  painter: _tab == 0
+                      ? _CropPainter(_photo!, _stNotifier)
+                      : _StickerPreviewPainter(
+                          photo: _photo!,
+                          stNotifier: _stNotifier,
+                          bg: _tab == 2
+                              ? (_darkBg ? _PreviewBg.dark : _PreviewBg.light)
+                              : _PreviewBg.checker,
+                        ),
+                ),
               ),
             ),
           ),
@@ -408,31 +417,27 @@ class _EditorScreenState extends State<EditorScreen> {
                   selected: _ratioIndex == i,
                   onSelected: (_) {
                     _pushUndo(_UndoControl.ratio, alwaysNew: true);
-                    setState(() {
-                      _ratioIndex = i;
-                      _st = _st.copyWith(
-                        crop: _st.crop.withRatio(
-                          cropRatios[i].$2,
-                          _photo!.width.toDouble(),
-                          _photo!.height.toDouble(),
-                        ),
-                      );
-                    });
+                    _stNotifier.value = _st.copyWith(
+                      crop: _st.crop.withRatio(
+                        cropRatios[i].$2,
+                        _photo!.width.toDouble(),
+                        _photo!.height.toDouble(),
+                      ),
+                    );
+                    setState(() => _ratioIndex = i);
                   },
                 ),
               ActionChip(
                 label: const Text('Restablecer'),
                 onPressed: () {
                   _pushUndo(_UndoControl.ratio, alwaysNew: true);
-                  setState(() {
-                    _ratioIndex = 0;
-                    _st = _st.copyWith(
-                      crop: CropData.full(
-                        _photo!.width.toDouble(),
-                        _photo!.height.toDouble(),
-                      ),
-                    );
-                  });
+                  _stNotifier.value = _st.copyWith(
+                    crop: CropData.full(
+                      _photo!.width.toDouble(),
+                      _photo!.height.toDouble(),
+                    ),
+                  );
+                  setState(() => _ratioIndex = 0);
                 },
               ),
             ],
@@ -442,7 +447,6 @@ class _EditorScreenState extends State<EditorScreen> {
     }
 
     if (_tab == 1) {
-      final posPct = (_st.textY * 100).round();
       return Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
@@ -457,69 +461,92 @@ class _EditorScreenState extends State<EditorScreen> {
             ),
             onChanged: (v) {
               _pushUndo(_UndoControl.text);
-              setState(() => _st = _st.copyWith(text: v));
+              _stNotifier.value = _st.copyWith(text: v);
             },
           ),
           const SizedBox(height: 12),
-          Text('Tamaño del texto (${_st.textSize.round()})'),
-          Slider(
-            min: 20,
-            max: 140,
-            divisions: 24,
-            label: '${_st.textSize.round()}',
-            semanticFormatterCallback: (v) => 'Tamaño ${v.round()}',
-            value: _st.textSize.clamp(20, 140),
-            onChanged: (v) {
-              _pushUndo(_UndoControl.textSize);
-              setState(() => _st = _st.copyWith(textSize: v));
+          ValueListenableBuilder<StickerData>(
+            valueListenable: _stNotifier,
+            builder: (context, st, _) {
+              final posPct = (st.textY * 100).round();
+              return Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text('Tamaño del texto (${st.textSize.round()})'),
+                  Slider(
+                    min: 20,
+                    max: 140,
+                    semanticFormatterCallback: (v) => 'Tamaño ${v.round()}',
+                    value: st.textSize.clamp(20, 140),
+                    onChanged: (v) {
+                      _pushUndo(_UndoControl.textSize);
+                      _stNotifier.value = st.copyWith(textSize: v);
+                    },
+                  ),
+                  Text('Posición vertical ($posPct%)'),
+                  Slider(
+                    min: 0.05,
+                    max: 0.95,
+                    semanticFormatterCallback: (v) =>
+                        'Posición ${(v * 100).round()}%',
+                    value: st.textY.clamp(0.05, 0.95),
+                    onChanged: (v) {
+                      _pushUndo(_UndoControl.textY);
+                      _stNotifier.value = st.copyWith(textY: v);
+                    },
+                  ),
+                  const Text('Color del texto'),
+                  const SizedBox(height: 6),
+                  _colorRow(st.textColor, (c) {
+                    _pushUndo(_UndoControl.textColor, alwaysNew: true);
+                    _stNotifier.value = st.copyWith(textColor: c);
+                  }),
+                  const Divider(height: 28),
+                  ValueListenableBuilder<double>(
+                    valueListenable: _borderSlider,
+                    builder: (context, bVal, _) {
+                      final bw = bVal.round();
+                      return Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(
+                            bw == 0
+                                ? 'Borde exterior: desactivado'
+                                : 'Borde exterior: $bw px',
+                          ),
+                          Slider(
+                            min: 0,
+                            max: 24,
+                            semanticFormatterCallback: (v) => v.round() == 0
+                                ? 'Sin borde'
+                                : 'Borde ${v.round()} píxeles',
+                            value: bVal.clamp(0, 24),
+                            onChanged: (v) {
+                              _pushUndo(_UndoControl.borderW);
+                              _borderSlider.value = v;
+                              final nextW = v.round();
+                              if (nextW != st.borderWidth) {
+                                _stNotifier.value =
+                                    st.copyWith(borderWidth: nextW);
+                              }
+                            },
+                          ),
+                        ],
+                      );
+                    },
+                  ),
+                  if (st.borderWidth > 0) ...[
+                    const Text('Color del borde'),
+                    const SizedBox(height: 6),
+                    _colorRow(st.borderColor, (c) {
+                      _pushUndo(_UndoControl.borderC, alwaysNew: true);
+                      _stNotifier.value = st.copyWith(borderColor: c);
+                    }),
+                  ],
+                ],
+              );
             },
           ),
-          Text('Posición vertical ($posPct%)'),
-          Slider(
-            min: 0.05,
-            max: 0.95,
-            divisions: 18,
-            label: '$posPct%',
-            semanticFormatterCallback: (v) => 'Posición ${(v * 100).round()}%',
-            value: _st.textY.clamp(0.05, 0.95),
-            onChanged: (v) {
-              _pushUndo(_UndoControl.textY);
-              setState(() => _st = _st.copyWith(textY: v));
-            },
-          ),
-          const Text('Color del texto'),
-          const SizedBox(height: 6),
-          _colorRow(_st.textColor, (c) {
-            _pushUndo(_UndoControl.textColor, alwaysNew: true);
-            setState(() => _st = _st.copyWith(textColor: c));
-          }),
-          const Divider(height: 28),
-          Text(
-            _st.borderWidth == 0
-                ? 'Borde exterior: desactivado'
-                : 'Borde exterior: ${_st.borderWidth} px',
-          ),
-          Slider(
-            min: 0,
-            max: 24,
-            divisions: 24,
-            label: _st.borderWidth == 0 ? 'Sin borde' : '${_st.borderWidth} px',
-            semanticFormatterCallback: (v) =>
-                v.round() == 0 ? 'Sin borde' : 'Borde ${v.round()} píxeles',
-            value: _st.borderWidth.toDouble().clamp(0, 24),
-            onChanged: (v) {
-              _pushUndo(_UndoControl.borderW);
-              setState(() => _st = _st.copyWith(borderWidth: v.round()));
-            },
-          ),
-          if (_st.borderWidth > 0) ...[
-            const Text('Color del borde'),
-            const SizedBox(height: 6),
-            _colorRow(_st.borderColor, (c) {
-              _pushUndo(_UndoControl.borderC, alwaysNew: true);
-              setState(() => _st = _st.copyWith(borderColor: c));
-            }),
-          ],
         ],
       );
     }
@@ -538,16 +565,18 @@ class _EditorScreenState extends State<EditorScreen> {
         const SizedBox(height: 12),
         const Text('Así se verá en el chat:'),
         const SizedBox(height: 8),
-        ClipRRect(
-          borderRadius: BorderRadius.circular(8),
-          child: SizedBox(
-            width: 110,
-            height: 110,
-            child: CustomPaint(
-              painter: _StickerPreviewPainter(
-                photo: _photo!,
-                st: _st,
-                bg: _darkBg ? _PreviewBg.dark : _PreviewBg.light,
+        RepaintBoundary(
+          child: ClipRRect(
+            borderRadius: BorderRadius.circular(8),
+            child: SizedBox(
+              width: 110,
+              height: 110,
+              child: CustomPaint(
+                painter: _StickerPreviewPainter(
+                  photo: _photo!,
+                  stNotifier: _stNotifier,
+                  bg: _darkBg ? _PreviewBg.dark : _PreviewBg.light,
+                ),
               ),
             ),
           ),
@@ -589,12 +618,13 @@ void _paintBackground(Canvas canvas, Size size, _PreviewBg bg) {
 
 class _CropPainter extends CustomPainter {
   final ui.Image photo;
-  final CropData crop;
+  final ValueNotifier<StickerData> stNotifier;
 
-  _CropPainter(this.photo, this.crop);
+  _CropPainter(this.photo, this.stNotifier) : super(repaint: stNotifier);
 
   @override
   void paint(Canvas canvas, Size size) {
+    final crop = stNotifier.value.crop;
     _paintBackground(canvas, size, _PreviewBg.checker);
     final pw = photo.width.toDouble();
     final ph = photo.height.toDouble();
@@ -606,7 +636,7 @@ class _CropPainter extends CustomPainter {
       photo,
       Rect.fromLTWH(0, 0, pw, ph),
       Rect.fromLTWH(ox, oy, pw * s, ph * s),
-      Paint()..filterQuality = FilterQuality.medium,
+      Paint()..filterQuality = FilterQuality.low,
     );
 
     final rect = Rect.fromLTWH(
@@ -645,22 +675,24 @@ class _CropPainter extends CustomPainter {
   }
 
   @override
-  bool shouldRepaint(_CropPainter old) => old.photo != photo || old.crop != crop;
+  bool shouldRepaint(_CropPainter old) =>
+      old.photo != photo || old.stNotifier != stNotifier;
 }
 
 class _StickerPreviewPainter extends CustomPainter {
   final ui.Image photo;
-  final StickerData st;
+  final ValueNotifier<StickerData> stNotifier;
   final _PreviewBg bg;
 
   _StickerPreviewPainter({
     required this.photo,
-    required this.st,
+    required this.stNotifier,
     required this.bg,
-  });
+  }) : super(repaint: stNotifier);
 
   @override
   void paint(Canvas canvas, Size size) {
+    final st = stNotifier.value;
     _paintBackground(canvas, size, bg);
     final pw = photo.width.toDouble();
     final ph = photo.height.toDouble();
@@ -681,12 +713,11 @@ class _StickerPreviewPainter extends CustomPainter {
     );
 
     if (st.borderWidth > 0) {
-      final dirs = st.borderWidth > 10 ? 16 : 8;
       final bPaint = Paint()
         ..colorFilter = ColorFilter.mode(Color(st.borderColor), BlendMode.srcIn)
-        ..filterQuality = FilterQuality.low;
-      for (int a = 0; a < dirs; a++) {
-        final rad = a * 2 * math.pi / dirs;
+        ..filterQuality = FilterQuality.none;
+      for (int a = 0; a < 8; a++) {
+        final rad = a * math.pi / 4;
         final off = Offset(math.cos(rad) * padPx, math.sin(rad) * padPx);
         canvas.drawImageRect(photo, src, dst.shift(off), bPaint);
       }
@@ -696,7 +727,7 @@ class _StickerPreviewPainter extends CustomPainter {
       photo,
       src,
       dst,
-      Paint()..filterQuality = FilterQuality.medium,
+      Paint()..filterQuality = FilterQuality.low,
     );
 
     if (st.text.trim().isNotEmpty) {
@@ -752,5 +783,5 @@ class _StickerPreviewPainter extends CustomPainter {
 
   @override
   bool shouldRepaint(_StickerPreviewPainter old) =>
-      old.photo != photo || old.st != st || old.bg != bg;
+      old.photo != photo || old.stNotifier != stNotifier || old.bg != bg;
 }
