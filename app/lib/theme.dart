@@ -104,3 +104,33 @@ class GradientButton extends StatelessWidget {
 Widget gradientAppBarBg() => const DecoratedBox(
       decoration: BoxDecoration(gradient: appBarGradient),
     );
+
+/// Logo de StickerFree, solo o dentro de una insignia con gradiente.
+class AppLogo extends StatelessWidget {
+  final double size;
+  final bool withBadge;
+
+  const AppLogo({super.key, this.size = 32, this.withBadge = false});
+
+  @override
+  Widget build(BuildContext context) {
+    final img = Image.asset(
+      'assets/logo.png',
+      width: withBadge ? size * 0.68 : size,
+      height: withBadge ? size * 0.68 : size,
+      fit: BoxFit.contain,
+      excludeFromSemantics: true,
+    );
+    if (!withBadge) return img;
+    return Container(
+      width: size,
+      height: size,
+      alignment: Alignment.center,
+      decoration: BoxDecoration(
+        gradient: brandGradient,
+        borderRadius: BorderRadius.circular(size * 0.24),
+      ),
+      child: img,
+    );
+  }
+}

@@ -36,6 +36,17 @@ class SettingsScreen extends StatelessWidget {
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
+            const Center(child: AppLogo(size: 72, withBadge: true)),
+            const SizedBox(height: 12),
+            Text(
+              'StickerFree',
+              textAlign: TextAlign.center,
+              style: Theme.of(context)
+                  .textTheme
+                  .titleLarge
+                  ?.copyWith(fontWeight: FontWeight.w700),
+            ),
+            const SizedBox(height: 16),
             const Text(
               'Todas las herramientas de StickerFree son gratuitas: sin anuncios, sin cuenta y sin subir tus fotos.',
               style: TextStyle(fontSize: 15),

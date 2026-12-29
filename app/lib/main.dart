@@ -70,7 +70,16 @@ class _BootScreenState extends State<_BootScreen> {
         }
         if (!snap.hasData) {
           return const Scaffold(
-            body: Center(child: CircularProgressIndicator()),
+            body: Center(
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  AppLogo(size: 84, withBadge: true),
+                  SizedBox(height: 20),
+                  CircularProgressIndicator(),
+                ],
+              ),
+            ),
           );
         }
         final (packs, warning) = snap.data!;
